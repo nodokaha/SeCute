@@ -5,11 +5,11 @@ description: Operate SeCute - run sandbox security checks, review the vulnerabil
 
 # SeCute operations
 
-SeCute tracks only the vulnerabilities that matter to one specific
-environment, checks code in a sandbox, and turns the records into
+SeCute checks code in a disposable sandbox, tracks vulnerabilities
+against a registered asset inventory, and turns the records into
 reports and readable articles. This skill is the operating procedure.
 
-## Daily review
+## Tracker review
 
 1. Refresh data: `POST /api/ingest` on the tracker (or
    `python -m app.ingest --source all`).

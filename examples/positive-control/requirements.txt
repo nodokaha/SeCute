@@ -1,0 +1,6 @@
+# PLANTED POSITIVE CONTROL: these versions are intentionally old and
+# have known vulnerabilities (see README.md). Do NOT install or use
+# them in a real application.
+requests==2.19.1
+PyYAML==3.12
+Jinja2==2.8

@@ -1,49 +1,91 @@
 # SeCute
 
-自分の環境に関係するセキュリティ情報だけを追い、検査し、記録するための個人用ツールセット。
+リポジトリやアプリを、使い捨てのサンドボックスで安全に検査し、結果を統一形式の JSON レポートで受け取るためのオープンソースのセキュリティチェック・ツールセットです。
 
-- **Tracker**：脆弱性情報（CISA KEV / OSV など）を取り込み、資産インベントリと突き合わせて「要対応」だけを追う Web アプリ
-- **Harness**：リポジトリやイメージを、使い捨ての Docker サンドボックスで安全に検査する CLI
-- **Reports / Articles**：蓄積した記録から、報告書（正式な記録）とカジュアルな解説記事（読み物）を同じデータで作る
+中心は **Harness**（サンドボックス検査 CLI）です。対象コードを自分の環境で直接実行せず、隔離したコンテナの中でスキャナを走らせ、正規化された `report.json` だけを持ち帰ります。あわせて、実行中のアプリが実際に何を送信しているかを監査する **Traffic audit** と、脆弱性情報を継続的に追いたい人向けの任意コンポーネント **Tracker** が含まれます。
 
-設計の全体像は [docs/design-2026-11-06.md](docs/design-2026-11-06.md) を参照。
+## 特徴
 
-## クイックスタート（Tracker）
+- **隔離実行**：使い捨てコンテナ、対象は読み取り専用マウント、ネットワークは既定で遮断、本番の資格情報は渡さない
+- **統一レポート**：チェックごとに結果を正規化した `report.json`（schema_version 2）。ツール版数・対象の commit・生出力の SHA256 などの検査証跡（provenance）付き
+- **失敗を成功と偽らない**：各チェックは `passed` / `findings` / `error` / `timeout` / `invalid` のいずれかを返し、全体も `complete` / `partial` / `failed` で表す。「ツールが落ちて何も見つからなかった」と「調べて何もなかった」を区別する
+- **陽性対照つき**：検出されるはずのものを仕込んだサンプル対象（`examples/positive-control/`）を同梱し、「ちゃんと検出できる」ことを先に確かめられる
+
+## 前提条件
+
+- Linux（Harness は Docker コンテナでスキャナを実行します）
+- Docker Engine（Tracker を使う場合は Docker Compose v2 も）
+- Python 3.10 以上（開発・テストは 3.12）
+- 初回のみ：スキャナイメージのビルドにネットワークと数百 MB のディスク容量（脆弱性 DB をイメージに同梱するため）
+
+## クイックスタート（Harness）
+
+```bash
+# 1. スキャナイメージのビルド（初回のみ）
+docker build -f harness/Dockerfile.scanner -t secute-scanner harness
+
+# 2. 陽性対照サンプルを検査する（検出されるのが正しい結果）
+python3 harness/seccheck.py run \
+    --target examples/positive-control --profile repo --out results/
+# → results/<日時>/report.json に、仕込んだ秘密情報への finding が出るはず
+
+# 3. 自分のリポジトリを検査する
+python3 harness/seccheck.py run \
+    --target /path/to/your/repo --profile repo --out results/
+```
+
+プロファイル：
+
+| profile | tools | 内容 |
+|---|---|---|
+| `repo` | gitleaks, osv-scanner | 秘密情報の混入（git 履歴を含む）と、依存関係の既知脆弱性 |
+| `sbom` | syft, grype | SBOM（部品表）を生成して脆弱性 DB と照合。ロックファイルやバージョン固定された依存宣言が必要 |
+
+結果の読み方・安全特性の詳細は [harness/README.md](harness/README.md) を参照。
+
+## Traffic audit（通信監査）
+
+実行中のアプリが「何を・どこへ送信したか」を監査する単体ツールです。サードパーティのプロキシ製品は使わず、Python 標準ライブラリと `openssl` CLI だけで実装した専用プロキシで通信を記録し、実行ごとに生成する偽の個人データ（カナリア）が許可リスト外へ流れたら検出します。
+
+```bash
+# 組み込みデモ（許可した宛先と無断のトラッカーへの送信を再現し、
+# トラッカー側だけが finding になることを確認できる）
+python3 harness/traffic_audit.py demo --out results/
+
+# 自分のアプリを監査する
+python3 harness/traffic_audit.py run --out results/ \
+    --allow api.example.com --source /path/to/your/repo \
+    -- python3 your_app.py
+```
+
+詳しくは [harness/README.md](harness/README.md) の「Traffic audit」節を参照。
+
+## Tracker（任意コンポーネント）
+
+脆弱性情報（CISA KEV / OSV など）を取り込み、自分の資産インベントリと突き合わせて「要対応」だけを追う Web アプリです。継続運用したい人向けで、Harness の利用には不要です。
 
 ```bash
 # .env に十分長いランダムトークンを設定してから起動
-printf 'SECUTE_API_TOKEN=%s\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" > .env
+printf 'SECUTE_API_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env
 docker compose up -d --build
 # 資産の初期登録（例）
 curl -X POST localhost:8080/api/ingest/seed \
-  -H "X-API-Token: $(grep '^SECUTE_API_TOKEN=' .env | cut -d= -f2-)" \
-  -H 'Content-Type: application/json' -d @tracker/config/assets.example.json
+  -H "X-API-Token: $(grep '^SECUTE_API_TOKEN=' .env | cut -d= -f2)" \
+  -H 'Content-Type: application/json' \
+  -d @tracker/config/assets.example.json
 # 脆弱性情報の取り込み
-curl -X POST localhost:8080/api/ingest -H "X-API-Token: $(grep '^SECUTE_API_TOKEN=' .env | cut -d= -f2-)"
+curl -X POST localhost:8080/api/ingest \
+  -H "X-API-Token: $(grep '^SECUTE_API_TOKEN=' .env | cut -d= -f2)"
 # ダッシュボード
 open http://localhost:8080/
 ```
 
-Tracker は個人用の前提。compose はポートを localhost にだけ bind する。公開ネットワークには出さず、リバースプロキシやアクセス制御の内側で使うこと。`SECUTE_API_TOKEN` は必須で、書き込み系 API（資産登録・取り込み・項目更新）に `X-API-Token` ヘッダーが必須になる。
+- compose はポートを localhost にだけ bind する。公開ネットワークには出さず、リバースプロキシやアクセス制御の内側で使うこと
+- `SECUTE_API_TOKEN` を設定すると、書き込み系 API（資産登録・取り込み・項目更新）に `X-API-Token` ヘッダーが必須になる
+- ソース（KEV / OSV）は独立に取り込まれ、片方が失敗しても他方は進む。データはソースごとに保持され、統合ビューはそこから再構築される（実行結果は `GET /api/ingest/runs` で確認できる）
+- 資産にバージョンがあり OSV が影響範囲を公開している場合、範囲で照合する。照合方法と根拠は項目の `match_method` / `match_reason` に残り、自動照合の項目は `unconfirmed` から始まる（確定は人が status を進める）
 
-取り込みまわりの性質：
-
-- ソース（KEV / OSV）は独立に取り込まれ、片方が失敗しても他方は進む。実行結果は `GET /api/ingest/runs` で確認できる
-- 脆弱性データはソースごとに保持され、表示用の統合ビューはそこから再構築される。再取り込みで他ソースの情報が消えることはない
-- 資産にバージョンがあり OSV が影響範囲を公開している場合、範囲で照合する（範囲外は項目化しない）。照合方法と根拠は項目の `match_method` / `match_reason` に残る
-- 自動照合で生まれた項目は `unconfirmed` から始まる。確定は人が status を進めて行う
-
-## Harness（サンドボックス検査）
-
-```bash
-# スキャナイメージのビルド（初回のみ）
-docker build -f harness/Dockerfile.scanner -t secute-scanner harness
-
-# リポジトリを検査（ネットワーク遮断、対象は読み取り専用マウント）
-python3 harness/seccheck.py run --target /path/to/repo --profile repo --out results/
-```
-
-結果は `results/<日時>/report.json`（正規化済み）と各ツールの生出力。詳しくは [harness/README.md](harness/README.md)。
+蓄積した記録からは、`templates/` を使って報告書（正式な記録）とカジュアルな解説記事（読み物）を同じデータで作れます。
 
 ## テスト
 
@@ -53,21 +95,27 @@ python -m pytest            # ユニットテスト（Docker 不要）
 python -m pytest -m docker  # ハーネスの隔離を実コンテナで確認（Docker が必要）
 ```
 
-Tracker の DB・取り込み・API と、Harness のチェック別ステータスや検査証跡（ツール版数・対象 commit・生出力のハッシュ）を検証する。Docker 統合テストは Docker のない環境では自動でスキップされる。
+Docker 統合テストは Docker のない環境では自動でスキップされます。
 
 ## 構成
 
 | パス | 内容 |
 |---|---|
-| `docs/` | 設計書 |
-| `tracker/` | 脆弱性トラッカー（FastAPI + SQLite） |
-| `harness/` | サンドボックス検査ハーネス（Docker + gitleaks / osv-scanner / trivy） |
+| `harness/` | サンドボックス検査ハーネス（seccheck.py）と通信監査（traffic_audit.py） |
+| `tracker/` | 脆弱性トラッカー（FastAPI + SQLite、任意コンポーネント） |
+| `examples/` | 陽性対照などのサンプル対象 |
 | `tests/` | pytest によるテスト一式 |
 | `templates/` | 報告書・記事のテンプレート |
+| `docs/` | 設計の要点（[design.md](docs/design.md)） |
 | `skills/secute/` | 運用手順をまとめたエージェント向け SKILL |
 
-## 進捗
+## 現在の状態と今後の予定
 
-- Phase 1（トラッカー読み取り専用版）：KEV / OSV 取り込み、資産登録、一覧・詳細 API、ダッシュボード
-- Phase 2（ハーネス最小版）：repo プロファイル（gitleaks + osv-scanner）をサンドボックスで実行し JSON を出力
-- Phase 3（統合）：状態管理の運用、報告書・記事の生成、日次ダイジェスト連携
+- Harness：`repo` / `sbom` プロファイル、チェック別ステータス、検査証跡まで実装済み
+- Traffic audit：単体ツールとして実装済み（Harness 本体への統合は今後）
+- Tracker：取り込み・照合・ダッシュボードまで実装済み（任意コンポーネントとして分離）
+- 今後の予定：CI（テスト＋イメージのビルド＋陽性対照への実スキャン）、Tracker の分離整理
+
+## ライセンス
+
+MIT License（[LICENSE](LICENSE) を参照）。
