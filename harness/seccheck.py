@@ -18,9 +18,12 @@ Safety properties:
   - secret values from gitleaks are never copied into the report
 
 Result integrity: every check reports its own status (passed /
-findings / error / timeout / invalid) and the report carries an
-overall status (complete / partial / failed), so a scanner that
-failed is never mistaken for a scanner that found nothing.
+findings / not_applicable / error / timeout / invalid) and the
+report carries an overall status (complete / partial / failed),
+so a scanner that failed is never mistaken for a scanner that
+found nothing, and a check whose subject matter simply does not
+exist in the target says so (not_applicable, with the reason)
+instead of claiming a clean pass.
 
 Evidence: the report also carries a provenance section — the tool
 versions the container itself reported, the scanner image id, the
@@ -39,7 +42,7 @@ from datetime import datetime
 
 IMAGE = "secute-scanner"
 HERE = os.path.dirname(os.path.abspath(__file__))
-HARNESS_VERSION = "0.5.0"
+HARNESS_VERSION = "0.6.0"
 REPORT_SCHEMA_VERSION = 2
 
 PROFILES = {
@@ -56,8 +59,12 @@ PROFILES = {
     # Dockerfile, Kubernetes, ...). Trivy's checks bundle is baked
     # into the scanner image's cache, so this runs fully offline.
     "iac": ["trivy-config"],
+    # Everything at once: the union of the profiles above. Checks
+    # whose subject matter is absent from the target report
+    # not_applicable (with a reason) instead of a silent pass.
+    "full": ["gitleaks", "osv-scanner", "syft", "grype",
+             "opengrep", "trivy-config"],
     # "image": ["trivy"],  # planned: scan a container image reference
-    # "web":   ["headers"],  # planned: TLS / header checks for public surface
 }
 
 # Opengrep rule directories (relative to /opt/opengrep-rules in the
@@ -240,7 +247,7 @@ TOOL_SPECS = {
     },
 }
 
-OK_STATUSES = ("passed", "findings")
+OK_STATUSES = ("passed", "findings", "not_applicable")
 
 
 def extract_findings(tool, raw):
@@ -393,6 +400,8 @@ def evaluate_tool(tool, out_dir, timed_out):
             # reads differently from "scanned and clean".
             entry["artifacts"] = len(raw.get("Results", []))
         if tool == "opengrep":
+            entry["artifacts"] = len(
+                raw.get("paths", {}).get("scanned", []))
             # Opengrep reports rule/engine problems in the output's
             # errors array instead of failing. If it reported errors
             # and still found nothing, the scan did not really happen:
@@ -405,7 +414,29 @@ def evaluate_tool(tool, out_dir, timed_out):
                     "and produced no findings"
                 )
                 return entry
-        entry["status"] = "findings" if entry["findings"] else "passed"
+        if entry["findings"]:
+            entry["status"] = "findings"
+            return entry
+        # No findings. Distinguish "scanned and clean" from "there
+        # was nothing for this check to scan": the latter is
+        # not_applicable, recorded with its reason, never a silent
+        # pass. Only tools with an unambiguous emptiness signal
+        # qualify; for the rest, empty output means a clean scan.
+        na_reason = None
+        if tool == "trivy-config" and entry.get("artifacts") == 0:
+            na_reason = ("no IaC/config files (Terraform, Dockerfile, "
+                         "Kubernetes, ...) found in the target")
+        elif tool == "opengrep" and entry.get("artifacts") == 0:
+            na_reason = ("no files matched the languages covered by "
+                         "the bundled rule set")
+        elif tool == "syft" and entry.get("artifacts") == 0:
+            na_reason = ("no packages identified in the target; "
+                         "the SBOM is empty")
+        if na_reason:
+            entry["status"] = "not_applicable"
+            entry["detail"] = na_reason
+        else:
+            entry["status"] = "passed"
         return entry
     # No output file at all.
     if exit_code in spec["missing_ok_exits"]:
@@ -571,6 +602,16 @@ def normalize(out_dir, target, profile, exit_code, log, timed_out=False,
     # failure is a knock-on effect, so say so instead of blaming grype.
     for tool, entry in tools.items():
         depends_on = TOOL_SPECS[tool].get("depends_on")
+        if (depends_on and entry["status"] == "passed"
+                and tools.get(depends_on, {}).get("status")
+                == "not_applicable"):
+            # The input existed but was empty (e.g. grype matched an
+            # SBOM with no packages): nothing was ever going to be
+            # found, so this check did not apply either.
+            entry["status"] = "not_applicable"
+            entry["detail"] = (
+                f"input from {depends_on} contained nothing to check "
+                f"({depends_on}: not_applicable)")
         if depends_on and entry["status"] in ("error", "timeout"):
             dep_status = tools.get(depends_on, {}).get("status")
             if dep_status not in OK_STATUSES:

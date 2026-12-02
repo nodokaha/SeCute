@@ -28,8 +28,8 @@ Output lands in `results/<YYYYMMDD-HHMMSS>/`:
 | `sbom` | syft, grype | SBOM-based scan (the approach Coolify uses): Syft catalogs the target's packages into an SBOM, Grype matches it against its vulnerability DB. Findings carry `fix_versions` and a `fix_available` / `no_fix` status. The target needs lockfiles, pinned versions or installed package metadata — unpinned declarations (e.g. a bare `fastapi` line in requirements.txt) identify nothing. The Grype DB is baked into the scanner image, so scans run with `--network none`; rebuild the image to refresh the DB |
 | `sast` | opengrep | Static analysis of the target's own code (Semgrep-compatible rules). The rule set is baked into the scanner image, pinned to a commit of the opengrep-rules repository, and scans run fully offline; the rules commit is recorded in the report's provenance (`opengrep_rules`). Findings carry the rule ID, a severity mapped from the rule (ERROR→high, WARNING→medium, INFO→low), the file/line, and the rule's CWE when provided. SAST is noisy by nature: a finding means "this pattern deserves a look", not "this is exploitable". If Opengrep reports engine/rule errors and produces no findings, the check is marked `error`, never `passed`. Note the generic rules also match some secrets, so a sast run can overlap with gitleaks findings |
 | `iac` | trivy (config) | Misconfiguration scan of IaC and config files (Terraform, Dockerfile, Kubernetes manifests, CloudFormation, ...). Trivy's checks bundle is pre-downloaded into the scanner image's cache, so scans run with `--network none`; the bundle digest is recorded in the report's provenance (`trivy_checks`). Findings carry the check ID (e.g. `AVD-AWS-0107`), severity, file/line and the suggested resolution. The report's `artifacts` count for this check is the number of config targets Trivy examined — 0 means the target held no config files at all, which is not the same as "scanned and clean" |
+| `full` | all of the above | Everything at once: the union of `repo`, `sbom`, `sast` and `iac`. Checks whose subject matter is absent from the target report `not_applicable` with a reason instead of a silent pass (see Statuses) |
 | `image` | trivy | planned |
-| `web` | header/TLS checks | planned |
 
 ## Traffic audit (`traffic_audit.py`)
 
@@ -148,6 +148,7 @@ Each tool entry in `report.json` carries a `status`:
 |---|---|
 | `passed` | the check ran and found nothing |
 | `findings` | the check ran and found something |
+| `not_applicable` | the check ran, but its subject matter does not exist in this target (no IaC files, no files in the rule set's languages, no identifiable packages); the reason is recorded in `detail`. Counts toward `complete`, never silently |
 | `error` | the tool exited abnormally or produced no output |
 | `timeout` | the container timeout cut the check off |
 | `invalid` | the tool's output was not valid JSON |

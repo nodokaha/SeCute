@@ -41,7 +41,7 @@
 ## レポートとステータス
 
 - 成果物は `report.json`（schema_version 2）に正規化する。チェック種別ごとに結果を持ち、生出力も併せて保存する
-- チェックのステータスは `passed` / `findings` / `error` / `timeout` / `invalid`、全体は `complete` / `partial` / `failed`。ツールが失敗した実行を「検出ゼロ」と表現しない
+- チェックのステータスは `passed` / `findings` / `not_applicable` / `error` / `timeout` / `invalid`、全体は `complete` / `partial` / `failed`。ツールが失敗した実行を「検出ゼロ」と表現せず、対象が存在しないチェックは理由つきで `not_applicable` と記録する
 - provenance として、ツール版数・対象の commit・生出力の SHA256 を記録し、後から実行を再構成できるようにする
 
 ## Traffic audit の考え方

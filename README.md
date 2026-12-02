@@ -99,6 +99,8 @@ python -m pytest -m docker  # ハーネスの隔離を実コンテナで確認�
 
 Docker 統合テストは Docker のない環境では自動でスキップされます。
 
+CI（GitHub Actions）は push のたびに、テスト一式に加えてスキャナイメージの実ビルドと陽性対照サンプルへの `full` スキャン＋検出アサート（`scripts/assert_positive_control.py`）を実行します。初見の利用者として README だけを頼りに一周する手順は `scripts/stranger-test.sh` にあり、実施記録は `docs/stranger-test.md` にあります。
+
 ## 構成
 
 | パス | 内容 |

@@ -71,7 +71,8 @@ SAST ルールセットの版も provenance に記録する（どのルールで
 
 - **P1**：`sast` プロファイル単独（Opengrep の追加、正規化、テスト、陽性対照）— **実装済み**（Opengrep 2.1.0、ルールはコミット固定で同梱。陽性対照の仕込み5種は全検出を実証）
 - **P2**：`iac` プロファイル（Trivy config）— **実装済み**（Trivy 0.58.1、チェックバンドルはイメージに同梱してオフライン実行、バンドルの digest を provenance に記録。陽性対照の Terraform 仕込みは13件検出を実証）
-- **P3**：`full` プロファイルと `not_applicable`、README と CI の更新
+- **P3**：`full` プロファイルと `not_applicable`、README の更新 — **実装済み**（`full` は6ツールの和集合。`not_applicable` は trivy-config の対象ファイル0件、opengrep のスキャン対象0件、syft のパッケージ同定0件で発動し、理由を detail に残す。grype は SBOM が空なら連動して not_applicable）
+- **CI**：GitHub Actions（`.github/workflows/ci.yml`）で、テスト一式＋スキャナイメージの実ビルド＋陽性対照への `full` スキャンと検出アサート（`scripts/assert_positive_control.py`）を push のたびに実行する
 
 ## 非ゴールと注意
 

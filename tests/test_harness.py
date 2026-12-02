@@ -199,12 +199,13 @@ def test_normalize_carries_schema_version_and_provenance(tmp_path):
     assert "provenance" not in r2
 
 
-def _opengrep_output(results, errors=None):
+def _opengrep_output(results, errors=None, scanned=None):
     return json.dumps({
         "version": "2.1.0",
         "results": results,
         "errors": errors or [],
-        "paths": {"scanned": []},
+        "paths": {"scanned": ["/target/src/app.py"]
+                  if scanned is None else scanned},
     })
 
 
@@ -319,15 +320,50 @@ def test_iac_run_normalizes_trivy_findings(tmp_path):
     assert first["config_type"] == "terraform"
 
 
-def test_iac_target_without_config_files_is_passed_with_zero_artifacts(
-        tmp_path):
+def test_iac_target_without_config_files_is_not_applicable(tmp_path):
     r = scenario(tmp_path, {
         "trivy-config.exit": "0",
         "trivy-config.json": _trivy_output(None),  # no Results key at all
     }, "iac")
     tool = r["tools"]["trivy-config"]
-    assert tool["status"] == "passed"
+    assert tool["status"] == "not_applicable"
     assert tool["artifacts"] == 0
+    assert "no IaC/config files" in tool["detail"]
+    assert r["status"] == "complete"  # N/A does not break completeness
+
+
+def test_sast_target_without_matching_files_is_not_applicable(tmp_path):
+    r = scenario(tmp_path, {
+        "opengrep.exit": "0",
+        "opengrep.json": _opengrep_output([], scanned=[]),
+    }, "sast")
+    tool = r["tools"]["opengrep"]
+    assert tool["status"] == "not_applicable"
+    assert tool["artifacts"] == 0
+    assert r["status"] == "complete"
+
+
+def test_sbom_empty_target_is_not_applicable_for_both_tools(tmp_path):
+    r = scenario(tmp_path, {
+        "syft.exit": "0",
+        "sbom.cdx.json": json.dumps({"components": []}),
+        "grype.exit": "0",
+        "grype.json": json.dumps({"matches": []}),
+    }, "sbom")
+    assert r["tools"]["syft"]["status"] == "not_applicable"
+    assert r["tools"]["grype"]["status"] == "not_applicable"
+    assert "syft" in r["tools"]["grype"]["detail"]
+    assert r["status"] == "complete"
+
+
+def test_full_profile_is_the_union_and_builds_all_tools():
+    union = {"gitleaks", "osv-scanner", "syft", "grype",
+             "opengrep", "trivy-config"}
+    assert set(seccheck.PROFILES["full"]) == union
+    script = seccheck.build_scan_script("full")
+    for marker in ("gitleaks", "osv-scanner", "syft", "grype",
+                   "opengrep scan", "trivy config"):
+        assert marker in script
 
 
 def test_iac_scan_script_uses_baked_checks_offline():
