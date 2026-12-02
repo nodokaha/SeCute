@@ -82,6 +82,19 @@ RUN curl -sSL -o /tmp/opengrep-rules.tar.gz \
  && chmod -R a+rX /opt/opengrep-rules \
  && rm /tmp/opengrep-rules.tar.gz
 
+# Pre-download the Trivy checks bundle into the image so config scans
+# run fully offline (--skip-check-update). The bundle is small (~3 MB);
+# its digest sits in /opt/trivy-cache/policy/metadata.json, which each
+# iac run copies into its output as provenance. Refresh by rebuilding.
+RUN mkdir -p /opt/trivy-cache /tmp/trivy-bundle-dummy \
+ && printf 'resource "aws_s3_bucket" "dummy" {}\n' \
+      > /tmp/trivy-bundle-dummy/main.tf \
+ && trivy config --cache-dir /opt/trivy-cache \
+      /tmp/trivy-bundle-dummy > /dev/null 2>&1 \
+ && test -f /opt/trivy-cache/policy/metadata.json \
+ && chmod -R a+rX /opt/trivy-cache \
+ && rm -rf /tmp/trivy-bundle-dummy
+
 # Bake the Grype vulnerability DB into the image so that scans run fully
 # offline (--network none). Refresh the DB by rebuilding the image.
 # The DB lives at a fixed path (not in root's home directory) and is

@@ -274,3 +274,66 @@ def test_sast_scan_script_uses_baked_rules_offline(tmp_path):
     assert "--disable-version-check" in script
     assert "RULES_VERSION" in script  # rules provenance is recorded
     assert "opengrep" not in seccheck.build_scan_script("repo")
+
+
+def _trivy_output(results=None):
+    out = {"SchemaVersion": 2, "ArtifactType": "filesystem"}
+    if results is not None:
+        out["Results"] = results
+    return json.dumps(out)
+
+
+def _trivy_result(misconfigs, target="main.tf"):
+    return {"Target": target, "Class": "config", "Type": "terraform",
+            "Misconfigurations": misconfigs}
+
+
+def _misconfig(rule, severity, line=17):
+    return {"ID": rule, "Title": "t", "Description": "d",
+            "Resolution": "fix it", "Severity": severity,
+            "Status": "FAIL", "CauseMetadata": {"StartLine": line}}
+
+
+def test_iac_run_normalizes_trivy_findings(tmp_path):
+    r = scenario(tmp_path, {
+        "trivy-config.exit": "0",
+        "trivy-config.json": _trivy_output([
+            _trivy_result([
+                _misconfig("AVD-AWS-0107", "HIGH"),
+                _misconfig("AVD-AWS-9999", "CRITICAL", 3),
+            ]),
+            _trivy_result([], target="Dockerfile"),
+        ]),
+    }, "iac")
+    assert r["status"] == "complete"
+    tool = r["tools"]["trivy-config"]
+    assert tool["status"] == "findings"
+    assert tool["artifacts"] == 2
+    assert [f["severity"] for f in tool["findings"]] == [
+        "high", "critical"]
+    first = tool["findings"][0]
+    assert first["rule"] == "AVD-AWS-0107"
+    assert first["file"] == "main.tf"
+    assert first["line"] == 17
+    assert first["resolution"] == "fix it"
+    assert first["config_type"] == "terraform"
+
+
+def test_iac_target_without_config_files_is_passed_with_zero_artifacts(
+        tmp_path):
+    r = scenario(tmp_path, {
+        "trivy-config.exit": "0",
+        "trivy-config.json": _trivy_output(None),  # no Results key at all
+    }, "iac")
+    tool = r["tools"]["trivy-config"]
+    assert tool["status"] == "passed"
+    assert tool["artifacts"] == 0
+
+
+def test_iac_scan_script_uses_baked_checks_offline():
+    script = seccheck.build_scan_script("iac")
+    assert "trivy config" in script
+    assert "--skip-check-update" in script
+    assert "--cache-dir /opt/trivy-cache" in script
+    assert "trivy-checks.json" in script  # bundle provenance is recorded
+    assert "trivy" not in seccheck.build_scan_script("repo")

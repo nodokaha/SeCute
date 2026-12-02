@@ -39,7 +39,7 @@ from datetime import datetime
 
 IMAGE = "secute-scanner"
 HERE = os.path.dirname(os.path.abspath(__file__))
-HARNESS_VERSION = "0.4.0"
+HARNESS_VERSION = "0.5.0"
 REPORT_SCHEMA_VERSION = 2
 
 PROFILES = {
@@ -52,6 +52,10 @@ PROFILES = {
     # Static analysis of the target's own code. Opengrep runs with the
     # rule set baked into the scanner image, fully offline.
     "sast": ["opengrep"],
+    # Infrastructure-as-code / configuration files (Terraform,
+    # Dockerfile, Kubernetes, ...). Trivy's checks bundle is baked
+    # into the scanner image's cache, so this runs fully offline.
+    "iac": ["trivy-config"],
     # "image": ["trivy"],  # planned: scan a container image reference
     # "web":   ["headers"],  # planned: TLS / header checks for public surface
 }
@@ -133,6 +137,7 @@ VERSION_COMMANDS = {
     "syft": "syft version",
     "grype": "grype version",
     "opengrep": "opengrep --version",
+    "trivy-config": "trivy --version",
 }
 
 
@@ -187,6 +192,17 @@ def build_scan_script(profile):
             "> /out/opengrep.log 2>&1; echo $? > /out/opengrep.exit; "
             "cd /target"
         )
+    if "trivy-config" in PROFILES[profile]:
+        # Record which checks bundle judged the target, as provenance.
+        lines.append(
+            "cp /opt/trivy-cache/policy/metadata.json "
+            "/out/trivy-checks.json 2>/dev/null || true"
+        )
+        lines.append(
+            "trivy config --format json --output /out/trivy-config.json "
+            "--cache-dir /opt/trivy-cache --skip-check-update /target "
+            "> /out/trivy-config.log 2>&1; echo $? > /out/trivy-config.exit"
+        )
     return "; ".join(lines)
 
 
@@ -212,6 +228,10 @@ TOOL_SPECS = {
     "opengrep": {
         "output": "opengrep.json", "exit_file": "opengrep.exit",
         "ok_exits": {0, 1}, "missing_ok_exits": set(),
+    },
+    "trivy-config": {
+        "output": "trivy-config.json", "exit_file": "trivy-config.exit",
+        "ok_exits": {0}, "missing_ok_exits": set(),
     },
     "grype": {
         "output": "grype.json", "exit_file": "grype.exit",
@@ -306,6 +326,25 @@ def extract_findings(tool, raw):
                 "category": meta.get("category"),
                 "cwe": meta.get("cwe"),
             })
+    elif tool == "trivy-config":
+        sev_map = {"CRITICAL": "critical", "HIGH": "high",
+                   "MEDIUM": "medium", "LOW": "low",
+                   "UNKNOWN": "unknown"}
+        for res in raw.get("Results", []):
+            for m in res.get("Misconfigurations", []):
+                if m.get("Status") not in (None, "FAIL"):
+                    continue
+                findings.append({
+                    "rule": m.get("ID"),
+                    "severity": sev_map.get(m.get("Severity", ""), ""),
+                    "message": m.get("Title"),
+                    "description": m.get("Description"),
+                    "resolution": m.get("Resolution"),
+                    "file": res.get("Target"),
+                    "line": (m.get("CauseMetadata") or {}).get(
+                        "StartLine"),
+                    "config_type": res.get("Type"),
+                })
     # syft produces the SBOM itself; it has no findings of its own.
     return findings
 
@@ -348,6 +387,11 @@ def evaluate_tool(tool, out_dir, timed_out):
         entry["findings"] = extract_findings(tool, raw)
         if tool == "syft":
             entry["artifacts"] = len(raw.get("components", []))
+        if tool == "trivy-config":
+            # How many config targets Trivy actually examined. Zero
+            # means the target held no IaC/config files at all, which
+            # reads differently from "scanned and clean".
+            entry["artifacts"] = len(raw.get("Results", []))
         if tool == "opengrep":
             # Opengrep reports rule/engine problems in the output's
             # errors array instead of failing. If it reported errors
@@ -423,6 +467,17 @@ def read_grype_db_info(out_dir):
         "schema_version": data.get("schemaVersion",
                                    data.get("schema_version")),
     }
+
+
+def read_trivy_checks_info(out_dir):
+    try:
+        with open(os.path.join(out_dir, "trivy-checks.json"),
+                  encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return None
+    digest = meta.get("Digest")
+    return {"digest": digest} if digest else None
 
 
 def read_opengrep_rules_info(out_dir):
@@ -501,6 +556,9 @@ def build_provenance(out_dir, target, profile, network, timeout,
     rules_info = read_opengrep_rules_info(out_dir)
     if rules_info:
         prov["opengrep_rules"] = rules_info
+    checks_info = read_trivy_checks_info(out_dir)
+    if checks_info:
+        prov["trivy_checks"] = checks_info
     return prov
 
 
