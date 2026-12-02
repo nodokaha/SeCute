@@ -1,0 +1,7 @@
+{
+  "article": "2026-12-02-digest.md",
+  "status": "draft",
+  "text": "JPCERT/CC週報。GeoServerは悪用可能性、Drupal coreは攻撃確認、JenkinsプラグインとMozilla製品にも脆弱性。修正済みバージョンへの更新を。詳しくは記事で #セキュリティ",
+  "weighted_length": 161,
+  "overlong": false
+}
