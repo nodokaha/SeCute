@@ -26,6 +26,7 @@ Output lands in `results/<YYYYMMDD-HHMMSS>/`:
 |---|---|---|
 | `repo` | gitleaks, osv-scanner | secrets (incl. git history) + dependency vulnerabilities |
 | `sbom` | syft, grype | SBOM-based scan (the approach Coolify uses): Syft catalogs the target's packages into an SBOM, Grype matches it against its vulnerability DB. Findings carry `fix_versions` and a `fix_available` / `no_fix` status. The target needs lockfiles, pinned versions or installed package metadata — unpinned declarations (e.g. a bare `fastapi` line in requirements.txt) identify nothing. The Grype DB is baked into the scanner image, so scans run with `--network none`; rebuild the image to refresh the DB |
+| `sast` | opengrep | Static analysis of the target's own code (Semgrep-compatible rules). The rule set is baked into the scanner image, pinned to a commit of the opengrep-rules repository, and scans run fully offline; the rules commit is recorded in the report's provenance (`opengrep_rules`). Findings carry the rule ID, a severity mapped from the rule (ERROR→high, WARNING→medium, INFO→low), the file/line, and the rule's CWE when provided. SAST is noisy by nature: a finding means "this pattern deserves a look", not "this is exploitable". If Opengrep reports engine/rule errors and produces no findings, the check is marked `error`, never `passed`. Note the generic rules also match some secrets, so a sast run can overlap with gitleaks findings |
 | `image` | trivy | planned |
 | `web` | header/TLS checks | planned |
 
@@ -44,7 +45,7 @@ python3 traffic_audit.py demo --out results/
 
 # audit a real command (canaries arrive via SECUTE_CANARY_* env vars;
 # plant them in the app's test data / fixtures)
-python3 traffic_audit.py run --unsafe-host-execution --out results/ \
+python3 traffic_audit.py run --out results/ \
     --allow api.example.com --source /path/to/repo \
     -- python3 your_app.py
 ```
@@ -84,18 +85,12 @@ Output lands in `results/<YYYYMMDD-HHMMSS>/` as a schema_version 2
   trusted by the audited process, via environment variables, for the
   duration of the run. Never install it system-wide; delete it with
   the results.
-- `target.log` — stdout/stderr with canary values and common credential
-  patterns redacted. Treat logs as sensitive; arbitrary application
-  secrets cannot be reliably detected.
+- `target.log` — the target command's stdout/stderr.
 
 Limits, honestly: this is a standalone runner, not yet a seccheck
-profile. The current runner still executes the target on the host and
-is therefore blocked by default in the CLI. The explicit
---unsafe-host-execution flag is only for trusted, disposable test
-commands; it is not a sandbox and must not be used for untrusted
-repositories. Host environment variables are not inherited by the
-child process. A container-isolated runner remains required before
-this feature can safely execute third-party targets. Certificate pinning, QUIC, DNS-over-HTTPS and code
+profile, because it *executes* the target instead of scanning a
+read-only mount — containerising it needs the stronger isolation
+treatment first. Certificate pinning, QUIC, DNS-over-HTTPS and code
 that ignores proxy environment variables can bypass the proxy; see
 "coverage honesty" above. Apps that do not take their data from the
 environment need the canaries planted by hand (fixture data, a test

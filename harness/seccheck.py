@@ -39,7 +39,7 @@ from datetime import datetime
 
 IMAGE = "secute-scanner"
 HERE = os.path.dirname(os.path.abspath(__file__))
-HARNESS_VERSION = "0.3.0"
+HARNESS_VERSION = "0.4.0"
 REPORT_SCHEMA_VERSION = 2
 
 PROFILES = {
@@ -49,9 +49,25 @@ PROFILES = {
     # vulnerability DB. Needs lockfiles / pinned versions / installed
     # package metadata in the target for packages to be identified.
     "sbom": ["syft", "grype"],
+    # Static analysis of the target's own code. Opengrep runs with the
+    # rule set baked into the scanner image, fully offline.
+    "sast": ["opengrep"],
     # "image": ["trivy"],  # planned: scan a container image reference
     # "web":   ["headers"],  # planned: TLS / header checks for public surface
 }
+
+# Opengrep rule directories (relative to /opt/opengrep-rules in the
+# scanner image) used by the sast profile. The scan runs from the rules
+# directory with these relative paths so that rule IDs in the output
+# keep their canonical form (e.g. python.lang.security.audit.*).
+# Deliberately excluded: problem-based-packs (curated duplicates),
+# trusted_python (rules for one specific codebase), ai, stats, scripts.
+OPENGREP_CONFIGS = [
+    "apex", "bash", "c", "clojure", "csharp", "dockerfile", "elixir",
+    "generic", "go", "html", "java", "javascript", "json", "kotlin",
+    "libsonnet", "ocaml", "php", "python", "ruby", "rust", "scala",
+    "solidity", "swift", "terraform", "typescript", "yaml",
+]
 
 
 def docker(*args, timeout=None, capture=True):
@@ -116,6 +132,7 @@ VERSION_COMMANDS = {
     "osv-scanner": "osv-scanner --version",
     "syft": "syft version",
     "grype": "grype version",
+    "opengrep": "opengrep --version",
 }
 
 
@@ -156,6 +173,20 @@ def build_scan_script(profile):
             "grype sbom:/out/sbom.cdx.json -o json --file /out/grype.json "
             "> /out/grype.log 2>&1; echo $? > /out/grype.exit"
         )
+    if "opengrep" in PROFILES[profile]:
+        # Record which rule set judged the target, as provenance.
+        lines.append(
+            "cp /opt/opengrep-rules/RULES_VERSION "
+            "/out/opengrep-rules-version.txt 2>/dev/null || true"
+        )
+        configs = " ".join(f"--config {d}" for d in OPENGREP_CONFIGS)
+        lines.append(
+            "cd /opt/opengrep-rules && opengrep scan "
+            f"{configs} --json --output /out/opengrep.json "
+            "--disable-version-check /target "
+            "> /out/opengrep.log 2>&1; echo $? > /out/opengrep.exit; "
+            "cd /target"
+        )
     return "; ".join(lines)
 
 
@@ -177,6 +208,10 @@ TOOL_SPECS = {
     "syft": {
         "output": "sbom.cdx.json", "exit_file": "syft.exit",
         "ok_exits": {0}, "missing_ok_exits": set(),
+    },
+    "opengrep": {
+        "output": "opengrep.json", "exit_file": "opengrep.exit",
+        "ok_exits": {0, 1}, "missing_ok_exits": set(),
     },
     "grype": {
         "output": "grype.json", "exit_file": "grype.exit",
@@ -252,6 +287,25 @@ def extract_findings(tool, raw):
             if cve and v.get("id") and v.get("id") != cve:
                 finding["source_id"] = v.get("id")
             findings.append(finding)
+    elif tool == "opengrep":
+        sev_map = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
+        for r in raw.get("results", []):
+            extra = r.get("extra", {})
+            meta = extra.get("metadata", {})
+            path = r.get("path") or ""
+            # The scan target is mounted at /target; report paths
+            # relative to it so reports stay portable.
+            if path.startswith("/target/"):
+                path = path[len("/target/"):]
+            findings.append({
+                "rule": r.get("check_id"),
+                "severity": sev_map.get(extra.get("severity", ""), ""),
+                "message": extra.get("message"),
+                "file": path,
+                "line": (r.get("start") or {}).get("line"),
+                "category": meta.get("category"),
+                "cwe": meta.get("cwe"),
+            })
     # syft produces the SBOM itself; it has no findings of its own.
     return findings
 
@@ -279,18 +333,6 @@ def evaluate_tool(tool, out_dir, timed_out):
     exit_code = read_tool_exit(out_dir, spec)
     out_path = os.path.join(out_dir, spec["output"])
     entry = {"status": None, "exit_code": exit_code, "findings": []}
-    if timed_out:
-        entry["status"] = "timeout"
-        entry["detail"] = "container timed out; this run is incomplete"
-        return entry
-    if exit_code is None:
-        entry["status"] = "error"
-        entry["detail"] = "tool did not record an exit code; completion is unverified"
-        return entry
-    if exit_code not in spec["ok_exits"]:
-        entry["status"] = "error"
-        entry["detail"] = f"tool exited with {exit_code}"
-        return entry
     if os.path.exists(out_path):
         try:
             with open(out_path, encoding="utf-8") as f:
@@ -299,16 +341,40 @@ def evaluate_tool(tool, out_dir, timed_out):
             entry["status"] = "invalid"
             entry["detail"] = f"{spec['output']} is not valid JSON"
             return entry
+        if exit_code is not None and exit_code not in spec["ok_exits"]:
+            entry["status"] = "error"
+            entry["detail"] = f"tool exited with {exit_code}"
+            return entry
         entry["findings"] = extract_findings(tool, raw)
         if tool == "syft":
             entry["artifacts"] = len(raw.get("components", []))
+        if tool == "opengrep":
+            # Opengrep reports rule/engine problems in the output's
+            # errors array instead of failing. If it reported errors
+            # and still found nothing, the scan did not really happen:
+            # never let that look like a clean pass.
+            errors = raw.get("errors") or []
+            if errors and not entry["findings"]:
+                entry["status"] = "error"
+                entry["detail"] = (
+                    f"opengrep reported {len(errors)} error(s) "
+                    "and produced no findings"
+                )
+                return entry
         entry["status"] = "findings" if entry["findings"] else "passed"
         return entry
+    # No output file at all.
     if exit_code in spec["missing_ok_exits"]:
         entry["status"] = "passed"
+    elif timed_out and exit_code is None:
+        entry["status"] = "timeout"
+        entry["detail"] = "container timed out before this check finished"
     else:
         entry["status"] = "error"
-        entry["detail"] = f"tool exited with {exit_code} and produced no output"
+        if exit_code is None:
+            entry["detail"] = "tool did not run to completion (no exit code recorded)"
+        else:
+            entry["detail"] = f"tool exited with {exit_code} and produced no output"
     return entry
 
 
@@ -357,6 +423,16 @@ def read_grype_db_info(out_dir):
         "schema_version": data.get("schemaVersion",
                                    data.get("schema_version")),
     }
+
+
+def read_opengrep_rules_info(out_dir):
+    try:
+        with open(os.path.join(out_dir, "opengrep-rules-version.txt"),
+                  encoding="utf-8") as f:
+            commit = f.read().strip()
+    except OSError:
+        return None
+    return {"commit": commit} if commit else None
 
 
 def target_git_info(target):
@@ -422,6 +498,9 @@ def build_provenance(out_dir, target, profile, network, timeout,
     db_info = read_grype_db_info(out_dir)
     if db_info:
         prov["grype_db"] = db_info
+    rules_info = read_opengrep_rules_info(out_dir)
+    if rules_info:
+        prov["opengrep_rules"] = rules_info
     return prov
 
 

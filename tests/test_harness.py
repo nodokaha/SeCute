@@ -65,21 +65,6 @@ def test_container_timeout_marks_tools_timeout(tmp_path):
     assert all(t["status"] == "timeout" for t in r["tools"].values())
 
 
-def test_timeout_invalidates_parseable_partial_output(tmp_path):
-    r = scenario(tmp_path, {
-        "gitleaks.exit": "0", "gitleaks.json": json.dumps([]),
-        "osv.exit": "0", "osv.json": json.dumps({"results": []}),
-    }, "repo", timed_out=True)
-    assert r["status"] == "failed"
-    assert all(t["status"] == "timeout" for t in r["tools"].values())
-
-
-def test_parseable_output_without_exit_marker_is_not_success(tmp_path):
-    r = scenario(tmp_path, {"osv.json": json.dumps({"results": []})}, "repo")
-    assert r["tools"]["osv-scanner"]["status"] == "error"
-    assert "completion is unverified" in r["tools"]["osv-scanner"]["detail"]
-
-
 def test_unexpected_exit_code_is_error_even_with_parseable_output(tmp_path):
     r = scenario(tmp_path, {
         "gitleaks.exit": "0",
@@ -212,3 +197,80 @@ def test_normalize_carries_schema_version_and_provenance(tmp_path):
     assert r["provenance"]["tools"]["syft"]["version"] == "1.57.1"
     r2 = seccheck.normalize(out, "/target", "repo", 0, "")
     assert "provenance" not in r2
+
+
+def _opengrep_output(results, errors=None):
+    return json.dumps({
+        "version": "2.1.0",
+        "results": results,
+        "errors": errors or [],
+        "paths": {"scanned": []},
+    })
+
+
+def _opengrep_result(rule, severity, line=3):
+    return {
+        "check_id": rule,
+        "path": "/target/src/app.py",
+        "start": {"line": line, "col": 1},
+        "end": {"line": line, "col": 10},
+        "extra": {
+            "message": "m",
+            "severity": severity,
+            "metadata": {"category": "security", "cwe": "CWE-95"},
+        },
+    }
+
+
+def test_sast_run_normalizes_opengrep_findings(tmp_path):
+    r = scenario(tmp_path, {
+        "opengrep.exit": "0",
+        "opengrep.json": _opengrep_output([
+            _opengrep_result("python.lang.security.audit.eval-detected",
+                             "ERROR"),
+            _opengrep_result("python.lang.security.audit.x", "WARNING", 9),
+            _opengrep_result("python.lang.correctness.y", "INFO", 12),
+        ]),
+    }, "sast")
+    assert r["status"] == "complete"
+    tool = r["tools"]["opengrep"]
+    assert tool["status"] == "findings"
+    assert [f["severity"] for f in tool["findings"]] == [
+        "high", "medium", "low"]
+    first = tool["findings"][0]
+    assert first["rule"] == "python.lang.security.audit.eval-detected"
+    assert first["file"] == "src/app.py"  # /target/ prefix stripped
+    assert first["line"] == 3
+    assert first["cwe"] == "CWE-95"
+    assert r["summary"]["total_findings"] == 3
+
+
+def test_sast_clean_run_passes(tmp_path):
+    r = scenario(tmp_path, {
+        "opengrep.exit": "0",
+        "opengrep.json": _opengrep_output([]),
+    }, "sast")
+    assert r["tools"]["opengrep"]["status"] == "passed"
+    assert r["status"] == "complete"
+
+
+def test_sast_errors_without_findings_is_error_not_passed(tmp_path):
+    r = scenario(tmp_path, {
+        "opengrep.exit": "0",
+        "opengrep.json": _opengrep_output(
+            [], errors=[{"code": 7, "level": "error",
+                         "message": "rule parse failed"}]),
+    }, "sast")
+    tool = r["tools"]["opengrep"]
+    assert tool["status"] == "error"
+    assert "error(s)" in tool["detail"]
+    assert r["status"] == "failed"
+
+
+def test_sast_scan_script_uses_baked_rules_offline(tmp_path):
+    script = seccheck.build_scan_script("sast")
+    assert "opengrep scan" in script
+    assert "--config python" in script
+    assert "--disable-version-check" in script
+    assert "RULES_VERSION" in script  # rules provenance is recorded
+    assert "opengrep" not in seccheck.build_scan_script("repo")

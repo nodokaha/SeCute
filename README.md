@@ -40,6 +40,7 @@ python3 harness/seccheck.py run \
 |---|---|---|
 | `repo` | gitleaks, osv-scanner | 秘密情報の混入（git 履歴を含む）と、依存関係の既知脆弱性 |
 | `sbom` | syft, grype | SBOM（部品表）を生成して脆弱性 DB と照合。ロックファイルやバージョン固定された依存宣言が必要 |
+| `sast` | opengrep | 自コードの静的解析（Semgrep 互換ルール）。ルールは版固定でイメージに同梱し、完全オフラインで実行 |
 
 結果の読み方・安全特性の詳細は [harness/README.md](harness/README.md) を参照。
 
@@ -111,7 +112,7 @@ Docker 統合テストは Docker のない環境では自動でスキップさ�
 
 ## 現在の状態と今後の予定
 
-- Harness：`repo` / `sbom` プロファイル、チェック別ステータス、検査証跡まで実装済み
+- Harness：`repo` / `sbom` / `sast` プロファイル、チェック別ステータス、検査証跡まで実装済み
 - Traffic audit：単体ツールとして実装済み（Harness 本体への統合は今後）
 - Tracker：取り込み・照合・ダッシュボードまで実装済み（任意コンポーネントとして分離）
 - 今後の予定：CI（テスト＋イメージのビルド＋陽性対照への実スキャン）、Tracker の分離整理

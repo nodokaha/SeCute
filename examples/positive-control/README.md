@@ -18,6 +18,7 @@
 | `requirements.txt` | requests 2.19.1（脆弱な旧版） | `repo` プロファイル / osv-scanner、`sbom` プロファイル / grype | CVE-2018-18074 など |
 | `requirements.txt` | PyYAML 3.12（脆弱な旧版） | 同上 | CVE-2017-18342 など |
 | `requirements.txt` | Jinja2 2.8（脆弱な旧版） | 同上 | CVE-2016-10745 など |
+| `sast_sample.py` | 危険な書き方5種：`eval`、shell 実行、pickle、SQL 文字列組み立て、危険な YAML ロード | `sast` プロファイル / opengrep | eval-detected、subprocess-shell-true、avoid-pickle、formatted-sql-query、avoid-pyyaml-load（全て実証済み） |
 
 CVE の一覧は脆弱性 DB の版によって増減します。表は代表例で、「このパッケージへの finding が 1 件以上あること」が合格条件です。スキャナの版によっては、ドキュメント例示のキーを意図的に除外（allowlist）している場合があります。その場合は他の仕込みで判定してください。
 
@@ -37,6 +38,10 @@ python3 harness/seccheck.py run \
 # SBOM 経由でも依存脆弱性が出るはず
 python3 harness/seccheck.py run \
     --target examples/positive-control --profile sbom --out results/
+
+# SAST では sast_sample.py の危険な書き方5種が出るはず
+python3 harness/seccheck.py run \
+    --target examples/positive-control --profile sast --out results/
 ```
 
 合格条件：どちらの `report.json` でも全体ステータスが `complete` で、`summary.total_findings` が 1 以上、`repo` では gitleaks と osv-scanner の両方に finding があること。
@@ -54,6 +59,7 @@ Docker を使わず、スキャナイメージにピン留めされたのと同�
 
 - gitleaks 8.21.2：finding 2 件（aws-access-token、generic-api-key）
 - osv-scanner 1.9.0：3 パッケージに計 28 件（Jinja2 14 件、PyYAML 4 件、requests 10 件）
+- opengrep 2.1.0（ルールは opengrep-rules のピン留めコミット）：finding 12 件。うち `sast_sample.py` の仕込み5種（eval、shell 実行、pickle、SQL 組み立て、危険な YAML ロード）は全て検出。一般ルールが `leaked_config.py` の秘密情報も重ねて検出する
 
 件数は脆弱性 DB の更新で増減します。ここで固定したいのは件数ではなく、「0 件にはならない」という性質です。
 
