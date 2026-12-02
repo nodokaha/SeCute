@@ -42,7 +42,7 @@ from datetime import datetime
 
 IMAGE = "secute-scanner"
 HERE = os.path.dirname(os.path.abspath(__file__))
-HARNESS_VERSION = "0.6.0"
+HARNESS_VERSION = "0.7.0"
 REPORT_SCHEMA_VERSION = 2
 
 PROFILES = {
@@ -73,11 +73,16 @@ PROFILES = {
 # keep their canonical form (e.g. python.lang.security.audit.*).
 # Deliberately excluded: problem-based-packs (curated duplicates),
 # trusted_python (rules for one specific codebase), ai, stats, scripts.
+# "secute" is not upstream: it is this project's own supplemental rule
+# set (harness/rules/secute.yaml, copied into the image by
+# Dockerfile.scanner), covering PHP reflected-XSS and open-redirect
+# shapes the upstream set under-detects — see
+# docs/field-test-2026-12-02.md for the validation against DVWA.
 OPENGREP_CONFIGS = [
     "apex", "bash", "c", "clojure", "csharp", "dockerfile", "elixir",
     "generic", "go", "html", "java", "javascript", "json", "kotlin",
     "libsonnet", "ocaml", "php", "python", "ruby", "rust", "scala",
-    "solidity", "swift", "terraform", "typescript", "yaml",
+    "solidity", "swift", "terraform", "typescript", "yaml", "secute",
 ]
 
 
@@ -190,6 +195,10 @@ def build_scan_script(profile):
         lines.append(
             "cp /opt/opengrep-rules/RULES_VERSION "
             "/out/opengrep-rules-version.txt 2>/dev/null || true"
+        )
+        lines.append(
+            "sha256sum /opt/opengrep-rules/secute/secute.yaml "
+            "> /out/secute-rules.sha256 2>/dev/null || true"
         )
         configs = " ".join(f"--config {d}" for d in OPENGREP_CONFIGS)
         lines.append(
@@ -521,6 +530,16 @@ def read_opengrep_rules_info(out_dir):
     return {"commit": commit} if commit else None
 
 
+def read_secute_rules_info(out_dir):
+    try:
+        with open(os.path.join(out_dir, "secute-rules.sha256"),
+                  encoding="utf-8") as f:
+            digest = f.read().split()[0].strip()
+    except (OSError, IndexError):
+        return None
+    return {"sha256": digest} if digest else None
+
+
 def target_git_info(target):
     """Best-effort, read-only evidence about the target's git state."""
     def git(*args):
@@ -587,6 +606,9 @@ def build_provenance(out_dir, target, profile, network, timeout,
     rules_info = read_opengrep_rules_info(out_dir)
     if rules_info:
         prov["opengrep_rules"] = rules_info
+    secute_rules_info = read_secute_rules_info(out_dir)
+    if secute_rules_info:
+        prov["secute_rules"] = secute_rules_info
     checks_info = read_trivy_checks_info(out_dir)
     if checks_info:
         prov["trivy_checks"] = checks_info

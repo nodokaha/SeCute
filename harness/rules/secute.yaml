@@ -1,0 +1,88 @@
+# SeCute's own supplemental Opengrep rules.
+#
+# The upstream opengrep-rules set (pinned separately, see
+# Dockerfile.scanner) under-detects two classic PHP shapes, confirmed
+# against DVWA in docs/field-test-2026-12-02.md: reflected XSS where
+# the page is assembled into an HTML fragment string instead of being
+# echoed directly, and open redirects built from request data. These
+# two taint rules cover those shapes. They were validated against
+# DVWA's per-level sources: they fire on the low/medium/high variants
+# and stay silent on the hardened "impossible" variants of the same
+# modules (where the value is escaped or rebuilt from an allow-list).
+#
+# The file is copied into the scanner image as the "secute" config
+# directory inside the upstream rules tree, so rule IDs surface in
+# reports as secute.php.security.* (the directory name is prepended
+# by Opengrep). Its SHA256 is recorded in each report's provenance.
+rules:
+  - id: php.security.xss.tainted-output
+    languages: [php]
+    severity: ERROR
+    mode: taint
+    message: >-
+      Request data reaches HTML output (echo/print or an HTML fragment
+      string) without escaping. This is the reflected-XSS shape: escape
+      with htmlspecialchars()/htmlentities() or cast to a number before
+      output.
+    metadata:
+      category: security
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation"
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $_GET
+              - pattern: $_POST
+              - pattern: $_REQUEST
+              - pattern: $_COOKIE
+              - pattern: $_FILES
+    pattern-sanitizers:
+      - patterns:
+          - pattern-either:
+              - pattern: htmlspecialchars(...)
+              - pattern: htmlentities(...)
+              - pattern: strip_tags(...)
+              - pattern: intval(...)
+              - pattern: floatval(...)
+              - pattern: "(int) $X"
+              - pattern: "(float) $X"
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: echo $...VARS;
+              - pattern: print $...VARS;
+      - patterns:
+          - pattern-either:
+              - pattern: $V .= $E;
+              - pattern: $V = $E;
+          - metavariable-regex:
+              metavariable: $E
+              regex: "(?s)(?=.*['\"][^'\"]*<)(?=.*(\\.\\s*['\"$]|['\"]\\s*\\.|\\{\\$))"
+
+  - id: php.security.redirect.tainted-header
+    languages: [php]
+    severity: ERROR
+    mode: taint
+    message: >-
+      Request data reaches a Location header without validation. This
+      is the open-redirect shape: map the input to an allow-listed
+      target instead of using it as the destination.
+    metadata:
+      category: security
+      cwe: "CWE-601: URL Redirection to Untrusted Site ('Open Redirect')"
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $_GET
+              - pattern: $_POST
+              - pattern: $_REQUEST
+              - pattern: $_COOKIE
+    pattern-sanitizers:
+      - patterns:
+          - pattern-either:
+              - pattern: intval(...)
+              - pattern: floatval(...)
+              - pattern: "(int) $X"
+              - pattern: "(float) $X"
+    pattern-sinks:
+      - patterns:
+          - pattern: header($H)

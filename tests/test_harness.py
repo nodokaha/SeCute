@@ -277,6 +277,32 @@ def test_sast_scan_script_uses_baked_rules_offline(tmp_path):
     assert "opengrep" not in seccheck.build_scan_script("repo")
 
 
+def test_sast_scan_script_includes_secute_supplemental_rules():
+    script = seccheck.build_scan_script("sast")
+    assert "--config secute" in script
+    # The supplemental rules' hash is recorded as provenance.
+    assert "secute-rules.sha256" in script
+    assert "--config secute" in seccheck.build_scan_script("full")
+
+
+def test_secute_rules_provenance_is_read(tmp_path):
+    digest = "a" * 64
+    (tmp_path / "secute-rules.sha256").write_text(
+        f"{digest}  /opt/opengrep-rules/secute/secute.yaml\n")
+    assert seccheck.read_secute_rules_info(str(tmp_path)) == {
+        "sha256": digest}
+    assert seccheck.read_secute_rules_info(str(tmp_path / "nope")) is None
+
+
+def test_secute_rules_file_ships_both_rules():
+    rules_path = os.path.join(os.path.dirname(__file__), "..",
+                              "harness", "rules", "secute.yaml")
+    with open(rules_path, encoding="utf-8") as f:
+        text = f.read()
+    assert "php.security.xss.tainted-output" in text
+    assert "php.security.redirect.tainted-header" in text
+
+
 def _trivy_output(results=None):
     out = {"SchemaVersion": 2, "ArtifactType": "filesystem"}
     if results is not None:

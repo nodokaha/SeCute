@@ -82,6 +82,14 @@ RUN curl -sSL -o /tmp/opengrep-rules.tar.gz \
  && chmod -R a+rX /opt/opengrep-rules \
  && rm /tmp/opengrep-rules.tar.gz
 
+# SeCute's own supplemental rules live in this repository
+# (harness/rules/), not in the upstream tarball. They are copied in as
+# an extra "secute" config directory inside the rules tree; the scan
+# records the file's SHA256 into each sast run's provenance. The
+# build context is harness/ (see .github/workflows/ci.yml).
+COPY rules /opt/opengrep-rules/secute
+RUN chmod -R a+rX /opt/opengrep-rules/secute
+
 # Pre-download the Trivy checks bundle into the image so config scans
 # run fully offline (--skip-check-update). The bundle is small (~3 MB);
 # its digest sits in /opt/trivy-cache/policy/metadata.json, which each
