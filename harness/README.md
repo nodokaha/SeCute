@@ -19,6 +19,7 @@ Output lands in `results/<YYYYMMDD-HHMMSS>/`:
 - `sbom.cdx.json` — CycloneDX SBOM of the target (sbom profile; kept as evidence)
 - `versions.txt`, `grype-db.json` — version banners and Grype DB metadata, recorded as evidence (see Provenance)
 - `*.log`, `*.exit` — tool logs and exit codes
+- `container.log` — the scan container's own output; the first place to look when a run fails before producing tool outputs (its tail is also printed when the run does not complete)
 
 ## Profiles
 

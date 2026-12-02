@@ -9,10 +9,18 @@ machine with Docker before relying on the harness:
 They assert the isolation properties the harness promises: with
 --network none the container cannot reach the network, and the
 target mount is read-only even for a process inside the sandbox.
+
+Every negative assertion here is paired with a positive control: a
+plain run with the same flags must succeed and produce its marker
+output first. Without that control, a container that never started
+(docker rejecting the run) would satisfy "returncode != 0" and the
+isolation tests would pass vacuously — which is exactly what hid a
+broken production invocation from CI until 2026-12-02.
 """
 import os
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -20,11 +28,31 @@ pytestmark = pytest.mark.docker
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+BASE_FLAGS = [
+    "--network", "none", "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges",
+]
+
 
 def _docker(*args, **kw):
     kw.setdefault("timeout", 120)
     return subprocess.run(["docker", *args], capture_output=True,
                           text=True, **kw)
+
+
+def _run(image, *args, **kw):
+    return _docker("run", "--rm", *BASE_FLAGS,
+                   "--user", f"{os.getuid()}:{os.getgid()}",
+                   image, *args, **kw)
+
+
+def _positive_control(image):
+    """The sandbox must actually run a trivial command."""
+    proc = _run(image, "bash", "-c", "echo secute-control-ok")
+    assert proc.returncode == 0, (
+        f"positive control failed; the sandbox cannot run at all: "
+        f"{proc.stderr.strip()[-500:]}")
+    assert "secute-control-ok" in proc.stdout
 
 
 @pytest.fixture(scope="module")
@@ -44,26 +72,48 @@ def scanner_image():
     return "secute-scanner"
 
 
-def test_network_is_cut(scanner_image, tmp_path):
-    proc = _docker(
-        "run", "--rm", "--network", "none", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges",
-        "--user", f"{os.getuid()}:{os.getgid()}",
-        scanner_image, "bash", "-c",
-        "curl -sS --max-time 5 https://example.com >/dev/null")
+def test_network_is_cut(scanner_image):
+    _positive_control(scanner_image)
+    proc = _run(scanner_image, "bash", "-c",
+                "curl -sS --max-time 5 https://example.com >/dev/null")
     assert proc.returncode != 0
+    # The failure must be the network being unreachable, not the
+    # container failing to start.
+    assert "Error response from daemon" not in proc.stderr
 
 
 def test_target_mount_is_read_only(scanner_image, tmp_path):
+    _positive_control(scanner_image)
     target = tmp_path / "target"
     target.mkdir()
     (target / "a.txt").write_text("x", encoding="utf-8")
     proc = _docker(
-        "run", "--rm", "--network", "none", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges", "--read-only",
+        "run", "--rm", *BASE_FLAGS, "--read-only",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "-v", f"{target}:/target:ro",
         scanner_image, "bash", "-c",
         "echo pwned > /target/a.txt")
     assert proc.returncode != 0
+    assert "Error response from daemon" not in proc.stderr
     assert (target / "a.txt").read_text(encoding="utf-8") == "x"
+
+
+def test_run_container_produces_tool_outputs(scanner_image, tmp_path):
+    """End to end through the production invocation: seccheck's own
+    run_container must leave per-tool exit records in the output
+    directory. If docker rejects the production flag set, this fails
+    even though every unit test passes."""
+    sys.path.insert(0, os.path.join(ROOT, "harness"))
+    import seccheck
+
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    exit_code, log, timed_out = seccheck.run_container(
+        str(target), str(out_dir), "repo", "none", 600)
+    assert not timed_out
+    assert (out_dir / "gitleaks.exit").exists(), (
+        f"scan script never ran; container log tail: {log[-500:]}")
+    assert (out_dir / "versions.txt").exists()

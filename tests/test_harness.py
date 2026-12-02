@@ -399,3 +399,29 @@ def test_iac_scan_script_uses_baked_checks_offline():
     assert "--cache-dir /opt/trivy-cache" in script
     assert "trivy-checks.json" in script  # bundle provenance is recorded
     assert "trivy" not in seccheck.build_scan_script("repo")
+
+
+def test_run_container_uses_portable_docker_flags(monkeypatch, tmp_path):
+    """The production docker invocation must not name a seccomp
+    profile explicitly: some Docker versions reject
+    "seccomp=default" outright, which silently produced empty scans
+    in CI (2026-12-02). The daemon default applies when unnamed."""
+    captured = {}
+
+    class FakeProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_docker(*args, **kw):
+        captured["args"] = args
+        return FakeProc()
+
+    monkeypatch.setattr(seccheck, "docker", fake_docker)
+    exit_code, log, timed_out = seccheck.run_container(
+        str(tmp_path), str(tmp_path), "repo", "none", 60)
+    assert exit_code == 0 and not timed_out
+    joined = " ".join(captured["args"])
+    assert "seccomp" not in joined
+    assert "no-new-privileges" in joined
+    assert "--cap-drop" in joined

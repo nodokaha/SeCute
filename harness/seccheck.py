@@ -42,7 +42,7 @@ from datetime import datetime
 
 IMAGE = "secute-scanner"
 HERE = os.path.dirname(os.path.abspath(__file__))
-HARNESS_VERSION = "0.7.0"
+HARNESS_VERSION = "0.7.1"
 REPORT_SCHEMA_VERSION = 2
 
 PROFILES = {
@@ -116,10 +116,13 @@ def run_container(target, out_dir, profile, network, timeout):
         "--memory", "2g", "--cpus", "2", "--pids-limit", "256",
         "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m",
         # Isolation hardening: no capabilities at all, no privilege
-        # escalation via setuid binaries, explicit default seccomp.
+        # escalation via setuid binaries. The seccomp profile is
+        # deliberately left to the daemon default: naming it
+        # explicitly ("seccomp=default") is not portable — some
+        # Docker versions reject the run outright, which leaves a
+        # scan with no tool outputs at all (seen in CI, 2026-12-02).
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
-        "--security-opt", "seccomp=default",
         # Never root inside the container. The host user's uid/gid also
         # keeps the results directory writable without opening it up.
         "--user", f"{os.getuid()}:{os.getgid()}",
@@ -698,6 +701,14 @@ def main():
     started_at = datetime.now().isoformat(timespec="seconds")
     exit_code, log, timed_out = run_container(target, out_dir, args.profile,
                                               args.network, args.timeout)
+    # The container's own output is the only evidence when a run
+    # fails before producing tool outputs (e.g. docker rejects the
+    # run). Always keep it next to the report, and show its tail
+    # when the run did not complete — never swallow it.
+    with open(os.path.join(out_dir, "container.log"), "w",
+              encoding="utf-8") as f:
+        f.write(log)
+    print(f"container exit code: {exit_code}")
     provenance = build_provenance(
         out_dir, target, args.profile, args.network, args.timeout,
         started_at, datetime.now().isoformat(timespec="seconds"))
@@ -705,6 +716,9 @@ def main():
                        timed_out=timed_out, provenance=provenance)
     print(f"report: {os.path.join(out_dir, 'report.json')}")
     print(f"status: {report['status']}")
+    if report["status"] == "failed" and log.strip():
+        tail = "\n".join(log.rstrip().splitlines()[-40:])
+        print("container log (tail):\n" + tail, file=sys.stderr)
     print(f"findings: {report['summary']['total_findings']}")
     for tool, data in report["tools"].items():
         line = f"  {tool}: {data['status']}, {len(data['findings'])} findings"
