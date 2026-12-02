@@ -1,0 +1,46 @@
+# Control tower
+
+The governance layer over the harness, tracker and newsroom:
+asset registry, written authorization (engagements), unified
+findings, and a zero-trust posture dashboard. Design and the
+boundaries it enforces: `docs/plan-control-tower.md`.
+
+```bash
+# 1. Register only assets that are yours to audit
+python3 tower.py asset add --id web1 --name "Public site" \
+    --type url --target https://example.com/ --owner "your name"
+
+# 2. Record an engagement: what may be checked, how, until when
+python3 tower.py engage add --asset web1 --techniques blackbox \
+    --from 2026-12-02 --to 2026-12-09 --by "your name"
+
+# 3. Run the built-in black-box posture checks (refused without
+#    a valid engagement)
+python3 tower.py check-web web1
+
+# 4. SAST etc. via the harness, under a "sast" engagement
+python3 tower.py run web1 --profile sast        # repo assets
+python3 tower.py import-report web1 path/to/report.json
+
+# 5. Render the dashboard
+python3 tower.py report   # -> site/index.html
+```
+
+## What the tower does and does not do
+
+- **Does**: registry, authorization gate, orchestration of the
+  existing harness profiles, non-destructive outside-in posture
+  checks (HTTPS/TLS validity and expiry, HTTP→HTTPS redirect,
+  HSTS, CSP, content-type options, frame protection,
+  Referrer-Policy, cookie flags, version disclosure,
+  security.txt), one findings ledger for every source, and a
+  static dashboard with per-asset zero-trust posture.
+- **Does not**: touch unregistered assets, run anything outside
+  an engagement's window/techniques, or automate intrusion.
+  Penetration work is performed by humans (or external tools)
+  inside an engagement; results are imported and tracked here.
+
+Findings from every source share one shape
+(`asset / source / check / severity / title / detail / evidence /
+found_at / status`) and are de-duplicated by content hash, so
+re-running a check never floods the ledger.

@@ -115,3 +115,65 @@ def test_draft_never_renders_until_approved(tmp_path):
     assert "テスト記事" in open(page, encoding="utf-8").read()
     post = json.load(open(post_path))
     assert post["status"] == "approved"
+
+
+import threading  # noqa: E402
+from http.server import BaseHTTPRequestHandler, HTTPServer  # noqa: E402
+
+
+class _StubLLM(BaseHTTPRequestHandler):
+    seen = {}
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        type(self).seen = {"path": self.path,
+                           "auth": self.headers.get("Authorization"),
+                           "json": json.loads(body)}
+        payload = json.dumps({"choices": [{"message": {
+            "content": RESPONSE}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *a):
+        pass
+
+
+def test_draft_talks_to_any_openai_compatible_endpoint(
+        tmp_path, monkeypatch):
+    server = HTTPServer(("127.0.0.1", 0), _StubLLM)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}/v1"
+        monkeypatch.setenv("NEWSROOM_LLM_BASE_URL", base)
+        monkeypatch.setenv("NEWSROOM_LLM_MODEL", "in-house-model")
+        monkeypatch.setenv("NEWSROOM_LLM_API_KEY", "test-key")
+        items_path = tmp_path / "items.json"
+        items_path.write_text(json.dumps({"items": [{
+            "source": "JPCERT/CC", "title": "t", "url": "https://e.jp",
+            "published": "2026-12-02", "summary": "s"}]}),
+            encoding="utf-8")
+        out = tmp_path / "response.txt"
+        rc = newsroom.cmd_draft(SimpleNamespace(
+            items=str(items_path), max_items=4, out=str(out),
+            base=str(tmp_path)))
+        assert rc == 0
+        assert out.read_text(encoding="utf-8") == RESPONSE
+        seen = _StubLLM.seen
+        assert seen["path"] == "/v1/chat/completions"
+        assert seen["auth"] == "Bearer test-key"
+        assert seen["json"]["model"] == "in-house-model"
+        prompt_sent = seen["json"]["messages"][0]["content"]
+        assert "https://e.jp" in prompt_sent
+    finally:
+        server.shutdown()
+
+
+def test_draft_refuses_without_endpoint_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEWSROOM_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("NEWSROOM_LLM_MODEL", raising=False)
+    rc = newsroom.cmd_draft(SimpleNamespace(
+        items="unused", max_items=4, out=None, base=str(tmp_path)))
+    assert rc == 1

@@ -10,11 +10,14 @@ Design: `docs/plan-newsroom.md`.
 # 1. Collect the last 24h from JPCERT/CC and CISA KEV
 python3 newsroom.py collect
 
-# 2. Build the drafting prompt from the collected items
-python3 newsroom.py prompt --items work/items.json --out work/prompt.txt
+# 2. Draft with the AI of your choice (see "Bring your own AI")
+python3 newsroom.py draft --items work/items.json
 
-# 3. Give the prompt to any OpenAI-compatible model (or a human),
-#    save the reply, and file it as a draft article + draft post
+#    ...or take the prompt to a model yourself, in two steps:
+#    python3 newsroom.py prompt --items work/items.json \
+#        --out work/prompt.txt
+
+# 3. File the response as a draft article + draft post
 python3 newsroom.py save --response work/response.txt \
     --items work/items.json
 
@@ -24,6 +27,35 @@ python3 newsroom.py approve 2026-12-02-digest.md
 # 5. Render the static site (approved articles only)
 python3 newsroom.py render
 ```
+
+## Bring your own AI
+
+The drafting model is not fixed. `draft` talks to any
+OpenAI-compatible chat completions endpoint, configured by
+environment variables only:
+
+```bash
+export NEWSROOM_LLM_BASE_URL=https://api.example.com/v1
+export NEWSROOM_LLM_MODEL=your-model-name
+export NEWSROOM_LLM_API_KEY=...   # optional; in-house endpoints
+                                  # often need no key
+python3 newsroom.py draft --items work/items.json
+```
+
+That endpoint can be a cloud API, **your own company's AI**, or a
+self-hosted model (vLLM, llama.cpp, Ollama, ...). Which one you
+should use depends on the material:
+
+- Public news (what `collect` gathers) is public already, so any
+  endpoint is fine.
+- Material from auditing your own products (harness reports,
+  unreleased findings) is **not** public. Route that to an AI you
+  operate yourself — that is exactly why the connection is
+  pluggable instead of hard-wired to one vendor.
+
+The two-step `prompt` → `save` flow remains available when the
+model sits behind a connector or a human copy-pastes the prompt.
+Either way, the tool itself never stores credentials.
 
 ## Rules of the road
 

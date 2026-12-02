@@ -190,12 +190,7 @@ POST>>>
 """
 
 
-def cmd_prompt(args):
-    with open(args.items, encoding="utf-8") as f:
-        items = json.load(f)["items"][:args.max_items]
-    if not items:
-        print("no items collected; nothing to draft", file=sys.stderr)
-        return 1
+def build_prompt(items):
     blocks = []
     for i, it in enumerate(items, 1):
         block = (f"[{i}] {it['source']} / {it['published']}\n"
@@ -204,13 +199,74 @@ def cmd_prompt(args):
         if it.get("action"):
             block += f"\n求められる対応: {it['action']}"
         blocks.append(block)
-    text = PROMPT_TEMPLATE.format(items="\n\n".join(blocks))
+    return PROMPT_TEMPLATE.format(items="\n\n".join(blocks))
+
+
+def load_items(path, max_items):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)["items"][:max_items]
+
+
+def cmd_prompt(args):
+    items = load_items(args.items, args.max_items)
+    if not items:
+        print("no items collected; nothing to draft", file=sys.stderr)
+        return 1
+    text = build_prompt(items)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             f.write(text)
         print(f"prompt for {len(items)} item(s) -> {args.out}")
     else:
         print(text)
+    return 0
+
+
+# ---------------------------------------------------------------- draft
+# Bring-your-own AI: any OpenAI-compatible chat completions endpoint
+# works — a cloud API, a company-operated AI, or a self-hosted model
+# (vLLM / llama.cpp / Ollama). Configured purely by environment:
+#   NEWSROOM_LLM_BASE_URL  e.g. https://api.example.com/v1
+#   NEWSROOM_LLM_MODEL     model name the endpoint serves
+#   NEWSROOM_LLM_API_KEY   optional; many in-house endpoints need none
+# The key is read from the environment at call time and never stored.
+
+def chat_completion(base_url, model, api_key, prompt, timeout=300):
+    url = base_url.rstrip("/") + "/chat/completions"
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.load(resp)
+    return data["choices"][0]["message"]["content"]
+
+
+def cmd_draft(args):
+    base_url = os.environ.get("NEWSROOM_LLM_BASE_URL", "")
+    model = os.environ.get("NEWSROOM_LLM_MODEL", "")
+    if not base_url or not model:
+        print("set NEWSROOM_LLM_BASE_URL and NEWSROOM_LLM_MODEL "
+              "(any OpenAI-compatible endpoint, including your own)",
+              file=sys.stderr)
+        return 1
+    items = load_items(args.items, args.max_items)
+    if not items:
+        print("no items collected; nothing to draft", file=sys.stderr)
+        return 1
+    content = chat_completion(base_url, model,
+                              os.environ.get("NEWSROOM_LLM_API_KEY"),
+                              build_prompt(items))
+    out = args.out or os.path.join(args.base, "work", "response.txt")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(content)
+    print(f"draft response from {model} -> {out}")
     return 0
 
 
@@ -411,6 +467,12 @@ def main(argv=None):
     p.add_argument("--max-items", type=int, default=4)
     p.add_argument("--out", default=None)
     p.set_defaults(fn=cmd_prompt)
+
+    p = sub.add_parser("draft")
+    p.add_argument("--items", required=True)
+    p.add_argument("--max-items", type=int, default=4)
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_draft)
 
     p = sub.add_parser("save")
     p.add_argument("--response", required=True)
