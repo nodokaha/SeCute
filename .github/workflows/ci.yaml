@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: pip install -r tests/requirements.txt
+      - name: Run the test suite (Docker-marked tests skip themselves)
+        run: python -m pytest
+
+  scanner:
+    # The verification the project promises instead of any one
+    # person's machine: build the real scanner image, scan the
+    # positive-control sample with every check, and assert the
+    # planted problems are actually detected.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the scanner image
+        run: docker build -f harness/Dockerfile.scanner
+             -t secute-scanner harness
+      - name: Scan the positive-control sample (full profile)
+        # --network bridge: osv-scanner consults OSV.dev (its
+        # database is not baked into the image); every other check
+        # runs from data baked into the image.
+        run: python3 harness/seccheck.py run
+             --target examples/positive-control
+             --profile full --out ci-results --network bridge
+      - name: Assert the planted problems were detected
+        run: python3 scripts/assert_positive_control.py
+             ci-results/*/report.json
