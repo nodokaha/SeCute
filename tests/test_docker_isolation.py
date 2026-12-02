@@ -22,8 +22,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _docker(*args, **kw):
+    kw.setdefault("timeout", 120)
     return subprocess.run(["docker", *args], capture_output=True,
-                          text=True, timeout=120, **kw)
+                          text=True, **kw)
 
 
 @pytest.fixture(scope="module")
