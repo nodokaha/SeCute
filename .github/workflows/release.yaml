@@ -1,0 +1,88 @@
+name: Release
+
+# Push a version tag (e.g. v0.1.0) to build the four tools as
+# static Linux binaries and publish them on the GitHub Release
+# page with checksums. The tag must match the version in every
+# crate's Cargo.toml; the release refuses to build otherwise.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Check the tag matches the crate versions
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          for crate in harness-rs tower-rs newsroom-rs traffic-audit-rs; do
+            V=$(grep -m1 '^version' "$crate/Cargo.toml" | cut -d'"' -f2)
+            if [ "$V" != "$TAG" ]; then
+              echo "version mismatch: tag v$TAG vs $crate $V" >&2
+              exit 1
+            fi
+          done
+          echo "release version: $TAG"
+
+      - name: Run the test suites first (no green tests, no release)
+        run: |
+          for crate in harness-rs tower-rs newsroom-rs traffic-audit-rs; do
+            (cd "$crate" && cargo test --release)
+          done
+
+      - name: Build static binaries (musl)
+        run: |
+          for crate in harness-rs tower-rs newsroom-rs traffic-audit-rs; do
+            cargo build --release --target x86_64-unknown-linux-musl \
+              --manifest-path "$crate/Cargo.toml"
+          done
+
+      - name: Collect artifacts with checksums
+        run: |
+          mkdir dist
+          VERSION="${GITHUB_REF_NAME#v}"
+          for pair in harness-rs:seccheck tower-rs:secute-tower \
+                      newsroom-rs:newsroom traffic-audit-rs:traffic-audit; do
+            crate="${pair%%:*}"
+            bin="${pair##*:}"
+            cp "$crate/target/x86_64-unknown-linux-musl/release/$bin" \
+               "dist/$bin-$VERSION-x86_64-linux-musl"
+          done
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          ls -la dist
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          SeCute の実行バイナリです（Linux x86_64、静的リンクなので
+          そのまま実行できます）。
+
+          含まれるもの:
+
+          - `seccheck` — サンドボックス検査ハーネス。Docker と、
+            リポジトリの `harness/Dockerfile.scanner` からビルドした
+            `secute-scanner` イメージが必要です
+          - `traffic-audit` — 通信監査プロキシ。`openssl` CLI が必要
+            です（組み込みデモは `python3` も使います）
+          - `newsroom` — ニュース編集室。`openssl` CLI が必要です
+          - `secute-tower` — 管制塔。`openssl` CLI が必要です
+            （`run` は `seccheck` バイナリを併用します）
+
+          検証: `SHA256SUMS` で各ファイルの SHA256 を確認して
+          ください（`sha256sum -c SHA256SUMS`）。
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "SeCute $GITHUB_REF_NAME" \
+            --notes-file release-notes.md

@@ -29,6 +29,11 @@
 
 ## クイックスタート（Harness）
 
+ビルド済みバイナリ（Linux x86_64、静的リンク）は
+[Releases](https://github.com/nodokaha/SeCute/releases) からも
+取得できます（`SHA256SUMS` で検証してください）。ソースから
+ビルドする場合は以下。
+
 ```bash
 # 1. seccheck バイナリのビルド
 cargo build --release --manifest-path harness-rs/Cargo.toml
