@@ -1,5 +1,13 @@
 # SeCute
 
+<p align="center">
+  <img src="docs/images/secute-icon.webp" width="200" alt="SeCute のイメージ画像：荷物を抱えて検査する、盾の番人">
+</p>
+
+<p align="center">
+  <a href="https://github.com/nodokaha/SeCute/actions/workflows/ci.yaml"><img src="https://github.com/nodokaha/SeCute/actions/workflows/ci.yaml/badge.svg" alt="CI status"></a>
+</p>
+
 リポジトリやアプリを、使い捨てのサンドボックスで安全に検査し、結果を統一形式の JSON レポートで受け取るためのオープンソースのセキュリティチェック・ツールセットです。
 
 中心は **Harness**（サンドボックス検査 CLI）です。対象コードを自分の環境で直接実行せず、隔離したコンテナの中でスキャナを走らせ、正規化された `report.json` だけを持ち帰ります。あわせて、実行中のアプリが実際に何を送信しているかを監査する **Traffic audit** と、脆弱性情報を継続的に追いたい人向けの任意コンポーネント **Tracker**、そして公開ニュースを一般向け記事にして発信する **Newsroom** が含まれます。
