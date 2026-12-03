@@ -23,22 +23,26 @@
 
 - Linux（Harness は Docker コンテナでスキャナを実行します）
 - Docker Engine（Tracker を使う場合は Docker Compose v2 も）
-- Python 3.10 以上（開発・テストは 3.12）
+- Rust ツールチェイン（Harness / Traffic audit / Newsroom / Control tower のビルド用）
+- Python 3.10 以上（Tracker とテスト用。開発・テストは 3.12）
 - 初回のみ：スキャナイメージのビルドにネットワークと数百 MB のディスク容量（脆弱性 DB をイメージに同梱するため）
 
 ## クイックスタート（Harness）
 
 ```bash
-# 1. スキャナイメージのビルド（初回のみ）
+# 1. seccheck バイナリのビルド
+cargo build --release --manifest-path harness-rs/Cargo.toml
+
+# 2. スキャナイメージのビルド（初回のみ）
 docker build -f harness/Dockerfile.scanner -t secute-scanner harness
 
-# 2. 陽性対照サンプルを検査する（検出されるのが正しい結果）
-python3 harness/seccheck.py run \
+# 3. 陽性対照サンプルを検査する（検出されるのが正しい結果）
+./harness-rs/target/release/seccheck run \
     --target examples/positive-control --profile repo --out results/
 # → results/<日時>/report.json に、仕込んだ秘密情報への finding が出るはず
 
-# 3. 自分のリポジトリを検査する
-python3 harness/seccheck.py run \
+# 4. 自分のリポジトリを検査する
+./harness-rs/target/release/seccheck run \
     --target /path/to/your/repo --profile repo --out results/
 ```
 
@@ -55,15 +59,17 @@ python3 harness/seccheck.py run \
 
 ## Traffic audit（通信監査）
 
-実行中のアプリが「何を・どこへ送信したか」を監査する単体ツールです。サードパーティのプロキシ製品は使わず、Python 標準ライブラリと `openssl` CLI だけで実装した専用プロキシで通信を記録し、実行ごとに生成する偽の個人データ（カナリア）が許可リスト外へ流れたら検出します。
+実行中のアプリが「何を・どこへ送信したか」を監査する単体ツールです。サードパーティのプロキシ製品は使わず、Rust と `openssl` CLI で実装した専用プロキシで通信を記録し、実行ごとに生成する偽の個人データ（カナリア）が許可リスト外へ流れたら検出します。
 
 ```bash
+cargo build --release --manifest-path traffic-audit-rs/Cargo.toml
+
 # 組み込みデモ（許可した宛先と無断のトラッカーへの送信を再現し、
 # トラッカー側だけが finding になることを確認できる）
-python3 harness/traffic_audit.py demo --out results/
+./traffic-audit-rs/target/release/traffic-audit demo --out results/
 
 # 自分のアプリを監査する
-python3 harness/traffic_audit.py run --out results/ \
+./traffic-audit-rs/target/release/traffic-audit run --out results/ \
     --allow api.example.com --source /path/to/your/repo \
     -- python3 your_app.py
 ```
@@ -100,6 +106,12 @@ open http://localhost:8080/
 ## テスト
 
 ```bash
+# Rust ツール群（Harness / Traffic audit / Newsroom / Control tower）
+for c in harness-rs traffic-audit-rs newsroom-rs tower-rs; do
+  (cd $c && cargo test --release)
+done
+
+# Tracker（Python）
 pip install -r tests/requirements.txt
 python -m pytest            # ユニットテスト（Docker 不要）
 python -m pytest -m docker  # ハーネスの隔離を実コンテナで確認（Docker が必要）
@@ -115,7 +127,11 @@ CI（GitHub Actions）は push のたびに、テスト一式に加えてスキ�
 
 | パス | 内容 |
 |---|---|
-| `harness/` | サンドボックス検査ハーネス（seccheck.py）と通信監査（traffic_audit.py） |
+| `harness-rs/` | サンドボックス検査ハーネス（seccheck、Rust 実装） |
+| `traffic-audit-rs/` | 通信監査プロキシ（traffic-audit、Rust 実装） |
+| `newsroom-rs/` | ニュース編集室（newsroom、Rust 実装） |
+| `tower-rs/` | 管制塔（secute-tower、Rust 実装） |
+| `harness/` | スキャナイメージ（Dockerfile.scanner）と SAST ルール |
 | `tracker/` | 脆弱性トラッカー（FastAPI + SQLite、任意コンポーネント） |
 | `examples/` | 陽性対照などのサンプル対象 |
 | `tests/` | pytest によるテスト一式 |
@@ -130,7 +146,8 @@ CI（GitHub Actions）は push のたびに、テスト一式に加えてスキ�
 - Tracker：取り込み・照合・ダッシュボードまで実装済み（任意コンポーネントとして分離）
 - Newsroom：収集→LLM 起草→承認→静的サイト生成まで実装済み（投稿は承認済みキューの先を別途接続する設計。`newsroom/README.md` 参照）
 - Control tower：資産台帳・実施許可・ブラックボックスポスチャ検査・所見集約ダッシュボードまで実装済み（`tower/README.md` 参照）
-- 今後の予定：CI（テスト＋イメージのビルド＋陽性対照への実スキャン）、Tracker の分離整理
+- Harness / Traffic audit / Newsroom / Control tower は Rust 実装（旧 Python 実装と出力互換を検証して置き換え済み）。Tracker のみ Python のまま
+- 今後の予定：Tracker の分離整理
 
 ## ライセンス
 

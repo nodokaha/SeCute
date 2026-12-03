@@ -23,7 +23,7 @@ works with the default `--network none`).
 
 ```console
 $ git clone --depth 1 https://github.com/digininja/DVWA.git dvwa
-$ python3 harness/seccheck.py run \
+$ ./harness-rs/target/release/seccheck run \
     --target ./dvwa --profile full --out results-dvwa --network bridge
 ```
 
@@ -90,7 +90,7 @@ variants side by side — DVWA's levels are exactly this shape — and
 re-run just the SAST check:
 
 ```console
-$ python3 harness/seccheck.py run \
+$ ./harness-rs/target/release/seccheck run \
     --target ./dvwa --profile sast --out results-sast
 ```
 

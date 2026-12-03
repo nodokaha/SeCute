@@ -10,12 +10,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run the Rust test suites (harness, tower, newsroom, traffic audit)
+        run: |
+          for crate in harness-rs tower-rs newsroom-rs traffic-audit-rs; do
+            (cd "$crate" && cargo test --release)
+          done
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install test dependencies
         run: pip install -r tests/requirements.txt
-      - name: Run the test suite (Docker-marked tests skip themselves)
+      - name: Run the Python test suite (tracker; Docker-marked tests skip themselves)
         run: python -m pytest
 
   scanner:
@@ -27,9 +33,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Build the seccheck binary
+        run: cargo build --release --manifest-path harness-rs/Cargo.toml
       - name: Build the scanner image
         run: docker build -f harness/Dockerfile.scanner
              -t secute-scanner harness
@@ -37,7 +46,7 @@ jobs:
         # --network bridge: osv-scanner consults OSV.dev (its
         # database is not baked into the image); every other check
         # runs from data baked into the image.
-        run: python3 harness/seccheck.py run
+        run: ./harness-rs/target/release/seccheck run
              --target examples/positive-control
              --profile full --out ci-results --network bridge
       - name: Assert the planted problems were detected

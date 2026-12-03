@@ -1,0 +1,118 @@
+{
+  "collected_at": "2026-12-02T08:24:28.173829+00:00",
+  "items": [
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: GeoServerに複数の脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#1",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【1】GeoServerに複数の脆弱性 情報源 https://geoserver.org/vulnerability/2026/11/23/cve-update.html 概要 GeoServerには、複数の脆弱性があります。CISAによると、今回修正された一部の脆弱性が悪用された可能性があるとのことです。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://www.cisa.gov/news-events/alerts/2026/11/27/cisa-adds-three-known-exploited-vulnerabilities-catalog"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: Drupal coreに例外的状況に対する確認が不適切である脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#2",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【2】Drupal coreに例外的状況に対する確認が不適切である脆弱性 情報源 https://www.drupal.org/sa-core-2026-019 概要 Drupal coreには、例外的状況に対する確認が不適切である脆弱性があります。本脆弱性は、2026年11月18日に公開された脆弱性（CVE-2026-132165）の修正後も、特定のインストール状態にあるサイトにおいて残存していた問題です。開発者は、今回修正された脆弱性を悪用した攻撃を確認しているとのことです。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://www.drupal.org/sa-core-2026-017"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: 複数のJenkinsプラグインに脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#3",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【3】複数のJenkinsプラグインに脆弱性 情報源 https://www.jenkins.io/security/advisory/2026-11-25/ 概要 複数のJenkinsプラグインには、脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: 複数のMozilla製品に脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#4",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【4】複数のMozilla製品に脆弱性 情報源 https://www.mozilla.org/en-US/security/advisories/mfsa2026-131/ 概要 複数のMozilla製品には、脆弱性があります。Firefox、Firefox ESR、Thunderbirdが影響を受けます。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://www.mozilla.org/en-US/security/advisories/"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: Apache Tomcatに複数の脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#5",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【5】Apache Tomcatに複数の脆弱性 情報源 https://jvn.jp/vu/JVNVU92527429/ 概要 Apache Tomcatには、複数の脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: OpenSSLに複数の脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#6",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【6】OpenSSLに複数の脆弱性 情報源 https://jvn.jp/vu/JVNVU95723901/ 概要 OpenSSLには、複数の脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://openssl-library.org/news/secadv/20261124.txt"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: 複数のVMware製品に脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#7",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【7】複数のVMware製品に脆弱性 情報源 https://support.broadcom.com/web/ecx/support-content-notification/-/external/content/SecurityAdvisories/0/39626 概要 複数のVMware製品には、脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: 複数のASUS製品に脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#8",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【8】複数のASUS製品に脆弱性 情報源 https://www.asus.com/security-advisory#2026-11-24 概要 複数のASUS製品には、脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: 複数のAdobe製品に脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#9",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【9】複数のAdobe製品に脆弱性 情報源 https://www.adobe.com/trust/security/products/campaign/apsb26-194.html 概要 複数のAdobe製品には、脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://www.adobe.com/trust/security/bulletins-and-advisories.html"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: Hex.pmに信頼できないデータのデシリアライゼーションの脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#10",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【10】Hex.pmに信頼できないデータのデシリアライゼーションの脆弱性 情報源 https://hex.pm/blog/security-incident-on-hexpm 概要 Hex.pmには、信頼できないデータのデシリアライゼーションの脆弱性がありました。運営元は、当該脆弱性を悪用した攻撃を確認しているとのことです。この問題に対する修正はすでに適用されています。運営元は利用者に対して、新しいレジストリ署名方式に対応したHexクライアントが公開されるまではサードパーティのミラーサイトは使用しないこと、パスワードの変更および二要素認証の再設定をすること、新しいレジストリ署名方式に対応したHexクライアントが公開され次第Hexクライアントを更新することなどを推奨しています。詳細は、運営元が提供する情報を参照してください。"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: Ghostscriptに解放済みメモリの使用の脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#11",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【11】Ghostscriptに解放済みメモリの使用の脆弱性 情報源 https://pwn.ai/upload2shell 概要 Ghostscriptには、解放済みメモリの使用の脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://github.com/ArtifexSoftware/ghostpdl"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: 複数のElastic製品に脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#12",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【12】複数のElastic製品に脆弱性 情報源 https://discuss.elastic.co/t/kibana-9-5-7-security-update-esa-2026-wwmh-mqwj/391848 概要 複数のElastic製品には、脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://discuss.elastic.co/c/announcements/security-announcements/31"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: Google Chromeに不適切な入力検証の脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#13",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【13】Google Chromeに不適切な入力検証の脆弱性 情報源 https://chromereleases.googleblog.com/2026/11/stable-channel-update-for-desktop_01734282054.html 概要 Google Chromeには、不適切な入力検証の脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: 複数のHPE製品に脆弱性",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#14",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【14】複数のHPE製品に脆弱性 情報源 https://support.hpe.com/hpesc/public/docDisplay?docId=hpesbhf05190en_us&docLocale=en_US 概要 複数のHPE製品には、脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://support.hpe.com/connect/s/securitybulletinlibrary"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "Weekly Report: JPCERT/CCが「TSUBAMEレポート Overflow（2026年7-9月）」を公開",
+      "url": "https://www.jpcert.or.jp/wr/2026/wr261202.html#15",
+      "published": "2026-12-02T09:07:00+09:00",
+      "summary": "【15】JPCERT/CCが「TSUBAMEレポート Overflow（2026年7-9月）」を公開 情報源 https://blogs.jpcert.or.jp/ja/2026/11/tsubame-overflow20260709.html 概要 JPCERT/CCは、ブログ「TSUBAMEレポート Overflow（2026年7-9月）」を公開しました。2026年7-9月の観測結果として、国内外に設置しているセンサーの観測動向の比較や、その他の活動などについて紹介しています。 ■JPCERT/CCからのお願い 本レポートに関するお問い合わせは ew-info@jpcert.or.jp 宛 にお願い致します。ただし、JPCERT/CCでは、提供する情報について具体的な内容そのものについてのご質問にはお答えできない場合もあります。またバックナンバーは、以下のURLからご利用いただけます。 https://www.jpcert.or.jp/wr/ 本メーリングリストの購読申込や購読停止、また登録した電子メールアドレスの変更などにつきましては、以下のURLを参照してください。 https://www.jpcert.or.jp/announce.html JPCERT/CCへのセキュリティインシデントの報告方法については以下のURLを参照してください。 https://www.jpcert.or.jp/form/ Topへ このページは役に立ちましたか？ はい いいえ その他、ご意見・ご感想などございましたら、ご記入ください。 こちらはご意見・ご感想用のフォームです。各社製品については、各社へお問い合わせください。 ※本フォームにいただいたコメントへの返信はできません。 返信をご希望の方は「お問合せ」 をご利用ください。 javascriptを有効にすると、ご回答いただけます。 ありがとうございました。 インシデント報告はこちらから << 前へ 次へ >> 公開資料を見る Weekly Report 四半期レポート ソフトウェア等の脆弱性関連情報に関する届出状況 研究・調査"
+    },
+    {
+      "source": "JPCERT/CC",
+      "title": "注意喚起: Movable TypeにおけるOSコマンドインジェクションの脆弱性（CVE-2026-125615）に関する注意喚起  (公開)",
+      "url": "https://www.jpcert.or.jp/at/2026/at260036.html",
+      "published": "2026-12-01T13:20:00+09:00",
+      "summary": ""
+    }
+  ],
+  "errors": []
+}

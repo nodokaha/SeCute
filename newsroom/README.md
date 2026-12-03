@@ -7,25 +7,27 @@ approval gate between drafting and anything public.
 Design: `docs/plan-newsroom.md`.
 
 ```bash
+cargo build --release --manifest-path newsroom-rs/Cargo.toml
+
 # 1. Collect the last 24h from JPCERT/CC and CISA KEV
-python3 newsroom.py collect
+./newsroom-rs/target/release/newsroom collect
 
 # 2. Draft with the AI of your choice (see "Bring your own AI")
-python3 newsroom.py draft --items work/items.json
+./newsroom-rs/target/release/newsroom draft --items work/items.json
 
 #    ...or take the prompt to a model yourself, in two steps:
-#    python3 newsroom.py prompt --items work/items.json \
+#    ./newsroom-rs/target/release/newsroom prompt --items work/items.json \
 #        --out work/prompt.txt
 
 # 3. File the response as a draft article + draft post
-python3 newsroom.py save --response work/response.txt \
+./newsroom-rs/target/release/newsroom save --response work/response.txt \
     --items work/items.json
 
 # 4. A human reads the draft and approves it
-python3 newsroom.py approve 2026-12-02-digest.md
+./newsroom-rs/target/release/newsroom approve 2026-12-02-digest.md
 
 # 5. Render the static site (approved articles only)
-python3 newsroom.py render
+./newsroom-rs/target/release/newsroom render
 ```
 
 ## Bring your own AI
@@ -39,7 +41,7 @@ export NEWSROOM_LLM_BASE_URL=https://api.example.com/v1
 export NEWSROOM_LLM_MODEL=your-model-name
 export NEWSROOM_LLM_API_KEY=...   # optional; in-house endpoints
                                   # often need no key
-python3 newsroom.py draft --items work/items.json
+./newsroom-rs/target/release/newsroom draft --items work/items.json
 ```
 
 That endpoint can be a cloud API, **your own company's AI**, or a

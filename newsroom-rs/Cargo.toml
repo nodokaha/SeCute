@@ -1,0 +1,14 @@
+[package]
+name = "secute-newsroom"
+version = "0.1.0"
+edition = "2021"
+description = "SeCute newsroom (Rust port): turn public security news into published writing"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+quick-xml = "0.31"
+
+[[bin]]
+name = "newsroom"
+path = "src/main.rs"

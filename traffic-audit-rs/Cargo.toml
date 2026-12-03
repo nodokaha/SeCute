@@ -1,0 +1,14 @@
+[package]
+name = "secute-traffic-audit"
+version = "0.1.0"
+edition = "2021"
+description = "SeCute traffic audit (Rust port): an original egress proxy that checks what a target app sends"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+sha2 = "0.10"
+
+[[bin]]
+name = "traffic-audit"
+path = "src/main.rs"

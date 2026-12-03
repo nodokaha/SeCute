@@ -20,7 +20,6 @@ broken production invocation from CI until 2026-12-02.
 import os
 import shutil
 import subprocess
-import sys
 
 import pytest
 
@@ -99,21 +98,32 @@ def test_target_mount_is_read_only(scanner_image, tmp_path):
 
 
 def test_run_container_produces_tool_outputs(scanner_image, tmp_path):
-    """End to end through the production invocation: seccheck's own
-    run_container must leave per-tool exit records in the output
-    directory. If docker rejects the production flag set, this fails
-    even though every unit test passes."""
-    sys.path.insert(0, os.path.join(ROOT, "harness"))
-    import seccheck
+    """End to end through the production invocation: the seccheck
+    binary's own container run must leave per-tool exit records in
+    the output directory. If docker rejects the production flag
+    set, this fails even though every unit test passes."""
+    binary = os.path.join(ROOT, "harness-rs", "target", "release",
+                          "seccheck")
+    if not os.path.exists(binary):
+        pytest.skip("seccheck binary not built "
+                    "(cargo build --release in harness-rs)")
 
     target = tmp_path / "target"
     target.mkdir()
     (target / "app.py").write_text("print('hello')\n", encoding="utf-8")
-    out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    exit_code, log, timed_out = seccheck.run_container(
-        str(target), str(out_dir), "repo", "none", 600)
-    assert not timed_out
+    out_base = tmp_path / "out"
+    proc = subprocess.run(
+        [binary, "run", "--target", str(target), "--profile", "repo",
+         "--out", str(out_base), "--network", "none",
+         "--timeout", "600"],
+        capture_output=True, text=True, timeout=900)
+    assert proc.returncode == 0, (
+        f"seccheck run failed: {proc.stdout[-300:]} "
+        f"{proc.stderr[-300:]}")
+    runs = [p for p in out_base.iterdir() if p.is_dir()]
+    assert len(runs) == 1
+    out_dir = runs[0]
     assert (out_dir / "gitleaks.exit").exists(), (
-        f"scan script never ran; container log tail: {log[-500:]}")
+        "scan script never ran; container log tail: "
+        f"{(out_dir / 'container.log').read_text()[-500:]}")
     assert (out_dir / "versions.txt").exists()

@@ -6,24 +6,27 @@ findings, and a zero-trust posture dashboard. Design and the
 boundaries it enforces: `docs/plan-control-tower.md`.
 
 ```bash
+cargo build --release --manifest-path tower-rs/Cargo.toml
+TOWER=./tower-rs/target/release/secute-tower
+
 # 1. Register only assets that are yours to audit
-python3 tower.py asset add --id web1 --name "Public site" \
+$TOWER asset add --id web1 --name "Public site" \
     --type url --target https://example.com/ --owner "your name"
 
 # 2. Record an engagement: what may be checked, how, until when
-python3 tower.py engage add --asset web1 --techniques blackbox \
+$TOWER engage add --asset web1 --techniques blackbox \
     --from 2026-12-02 --to 2026-12-09 --by "your name"
 
 # 3. Run the built-in black-box posture checks (refused without
 #    a valid engagement)
-python3 tower.py check-web web1
+$TOWER check-web web1
 
 # 4. SAST etc. via the harness, under a "sast" engagement
-python3 tower.py run web1 --profile sast        # repo assets
-python3 tower.py import-report web1 path/to/report.json
+$TOWER run web1 --profile sast        # repo assets
+$TOWER import-report web1 path/to/report.json
 
 # 5. Render the dashboard
-python3 tower.py report   # -> site/index.html
+$TOWER report   # -> site/index.html
 ```
 
 ## What the tower does and does not do

@@ -1,0 +1,47 @@
+あなたは一般向けセキュリティニュースの書き手です。以下の素材だけを
+使って、今日のまとめ記事を Markdown で書いてください。
+
+ルール:
+- 素材に書かれた事実だけを使う。数字・製品名・バージョンは素材の
+  表記をそのまま写す
+- 推測や、素材にない背景説明を足さない
+- 煽らない。恐怖ではなく「何をすればいいか」を伝える
+- 構成: 見出し(#) → 導入2〜3文 → 項目ごとに小見出し(##)で
+  「何が起きたか／誰に関係するか／何をすればいいか」→
+  最後に「出典」として素材のURLを列挙
+- 記事の最後に「（この記事はAIが下書きし、公開前に人間が確認しています）」
+  と1行入れる
+
+あわせて、X（旧Twitter）への投稿文も1つ作ってください。
+- 140字程度まで。記事の要点と「詳しくは記事で」の一言、出典ではなく
+  記事への言及として書く（URLは後から付けるので入れない）
+- ハッシュタグは #セキュリティ を1つだけ
+
+出力は必ず次の形式で:
+<<<ARTICLE
+（記事の Markdown 全文）
+ARTICLE>>>
+<<<POST
+（投稿文）
+POST>>>
+
+素材:
+[1] JPCERT/CC / 2026-12-02T09:07:00+09:00
+タイトル: Weekly Report: GeoServerに複数の脆弱性
+URL: https://www.jpcert.or.jp/wr/2026/wr261202.html#1
+概要: 【1】GeoServerに複数の脆弱性 情報源 https://geoserver.org/vulnerability/2026/11/23/cve-update.html 概要 GeoServerには、複数の脆弱性があります。CISAによると、今回修正された一部の脆弱性が悪用された可能性があるとのことです。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://www.cisa.gov/news-events/alerts/2026/11/27/cisa-adds-three-known-exploited-vulnerabilities-catalog
+
+[2] JPCERT/CC / 2026-12-02T09:07:00+09:00
+タイトル: Weekly Report: Drupal coreに例外的状況に対する確認が不適切である脆弱性
+URL: https://www.jpcert.or.jp/wr/2026/wr261202.html#2
+概要: 【2】Drupal coreに例外的状況に対する確認が不適切である脆弱性 情報源 https://www.drupal.org/sa-core-2026-019 概要 Drupal coreには、例外的状況に対する確認が不適切である脆弱性があります。本脆弱性は、2026年11月18日に公開された脆弱性（CVE-2026-132165）の修正後も、特定のインストール状態にあるサイトにおいて残存していた問題です。開発者は、今回修正された脆弱性を悪用した攻撃を確認しているとのことです。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://www.drupal.org/sa-core-2026-017
+
+[3] JPCERT/CC / 2026-12-02T09:07:00+09:00
+タイトル: Weekly Report: 複数のJenkinsプラグインに脆弱性
+URL: https://www.jpcert.or.jp/wr/2026/wr261202.html#3
+概要: 【3】複数のJenkinsプラグインに脆弱性 情報源 https://www.jenkins.io/security/advisory/2026-11-25/ 概要 複数のJenkinsプラグインには、脆弱性があります。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。
+
+[4] JPCERT/CC / 2026-12-02T09:07:00+09:00
+タイトル: Weekly Report: 複数のMozilla製品に脆弱性
+URL: https://www.jpcert.or.jp/wr/2026/wr261202.html#4
+概要: 【4】複数のMozilla製品に脆弱性 情報源 https://www.mozilla.org/en-US/security/advisories/mfsa2026-131/ 概要 複数のMozilla製品には、脆弱性があります。Firefox、Firefox ESR、Thunderbirdが影響を受けます。この問題は、当該製品を修正済みのバージョンに更新することで解決します。詳細は、開発者が提供する情報を参照してください。 関連文書 https://www.mozilla.org/en-US/security/advisories/

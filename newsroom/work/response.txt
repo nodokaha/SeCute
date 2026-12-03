@@ -1,0 +1,48 @@
+<<<ARTICLE
+# JPCERT/CC週報まとめ：GeoServer、Drupal core、Jenkinsプラグイン、Mozilla製品の脆弱性
+
+JPCERT/CCのWeekly Reportで、GeoServer、Drupal core、複数のJenkinsプラグイン、複数のMozilla製品に関する脆弱性が案内されています。いずれも、当該製品を修正済みのバージョンに更新することで解決するとされています。利用している製品があるか確認し、開発者が提供する情報に従ってください。
+
+## GeoServerに複数の脆弱性
+
+- 何が起きたか：GeoServerに複数の脆弱性があります。CISAによると、今回修正された一部の脆弱性が悪用された可能性があるとのことです。
+- 誰に関係するか：GeoServerを利用している環境です。
+- 何をすればいいか：当該製品を修正済みのバージョンに更新してください。詳細は開発者が提供する情報を参照してください。
+
+## Drupal coreに例外的状況に対する確認が不適切である脆弱性
+
+- 何が起きたか：Drupal coreに、例外的状況に対する確認が不適切である脆弱性があります。2026年11月18日に公開された脆弱性（CVE-2026-132165）の修正後も、特定のインストール状態にあるサイトにおいて残存していた問題です。開発者は、今回修正された脆弱性を悪用した攻撃を確認しているとのことです。
+- 誰に関係するか：Drupal coreを利用しているサイトです。特に、特定のインストール状態にあるサイトが関係します。
+- 何をすればいいか：当該製品を修正済みのバージョンに更新してください。詳細は開発者が提供する情報を参照してください。
+
+## 複数のJenkinsプラグインに脆弱性
+
+- 何が起きたか：複数のJenkinsプラグインに脆弱性があります。
+- 誰に関係するか：複数のJenkinsプラグインを利用している環境です。
+- 何をすればいいか：当該製品を修正済みのバージョンに更新してください。詳細は開発者が提供する情報を参照してください。
+
+## 複数のMozilla製品に脆弱性
+
+- 何が起きたか：複数のMozilla製品に脆弱性があります。Firefox、Firefox ESR、Thunderbirdが影響を受けます。
+- 誰に関係するか：Firefox、Firefox ESR、Thunderbirdを利用している人です。
+- 何をすればいいか：当該製品を修正済みのバージョンに更新してください。詳細は開発者が提供する情報を参照してください。
+
+## 出典
+
+- https://www.jpcert.or.jp/wr/2026/wr261202.html#1
+- https://geoserver.org/vulnerability/2026/11/23/cve-update.html
+- https://www.cisa.gov/news-events/alerts/2026/11/27/cisa-adds-three-known-exploited-vulnerabilities-catalog
+- https://www.jpcert.or.jp/wr/2026/wr261202.html#2
+- https://www.drupal.org/sa-core-2026-019
+- https://www.drupal.org/sa-core-2026-017
+- https://www.jpcert.or.jp/wr/2026/wr261202.html#3
+- https://www.jenkins.io/security/advisory/2026-11-25/
+- https://www.jpcert.or.jp/wr/2026/wr261202.html#4
+- https://www.mozilla.org/en-US/security/advisories/mfsa2026-131/
+- https://www.mozilla.org/en-US/security/advisories/
+
+（この記事はAIが下書きし、公開前に人間が確認しています）
+ARTICLE>>>
+<<<POST
+JPCERT/CC週報。GeoServerは悪用可能性、Drupal coreは攻撃確認、JenkinsプラグインとMozilla製品にも脆弱性。修正済みバージョンへの更新を。詳しくは記事で #セキュリティ
+POST>>>

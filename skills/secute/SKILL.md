@@ -22,7 +22,7 @@ reports and readable articles. This skill is the operating procedure.
 ## Running a check (harness)
 
 ```bash
-python3 harness/seccheck.py run --target <path> --profile repo --out results/
+./harness-rs/target/release/seccheck run --target <path> --profile repo --out results/
 ```
 
 - Default is `--network none`. Use `--network bridge` only when the

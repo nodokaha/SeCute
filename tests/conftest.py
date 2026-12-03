@@ -1,12 +1,13 @@
-"""Shared test setup: make the harness and tracker importable and
-provide a throwaway tracker database per test."""
+"""Shared test setup: make the tracker importable and provide a
+throwaway tracker database per test. (The harness, tower,
+newsroom and traffic audit are Rust now; their tests live in the
+crates and run under cargo test.)"""
 import os
 import sys
 
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "harness"))
 sys.path.insert(0, os.path.join(ROOT, "tracker"))
 
 

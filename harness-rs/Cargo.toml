@@ -1,0 +1,16 @@
+[package]
+name = "secute-harness"
+version = "0.1.0"
+edition = "2021"
+description = "SeCute harness (Rust port): run security scanners in a disposable container and collect a normalized report"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[[bin]]
+name = "seccheck"
+path = "src/main.rs"
+
+[dev-dependencies]
+sha2 = "0.10"

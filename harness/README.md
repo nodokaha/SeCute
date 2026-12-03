@@ -7,9 +7,13 @@ everything happens inside the sandbox.
 
 ## Usage
 
+From the repository root:
+
 ```bash
-docker build -f Dockerfile.scanner -t secute-scanner .
-python3 seccheck.py run --target /path/to/repo --profile repo --out results/
+cargo build --release --manifest-path harness-rs/Cargo.toml
+docker build -f harness/Dockerfile.scanner -t secute-scanner harness
+./harness-rs/target/release/seccheck run \
+    --target /path/to/repo --profile repo --out results/
 ```
 
 Output lands in `results/<YYYYMMDD-HHMMSS>/`:
@@ -32,22 +36,25 @@ Output lands in `results/<YYYYMMDD-HHMMSS>/`:
 | `full` | all of the above | Everything at once: the union of `repo`, `sbom`, `sast` and `iac`. Checks whose subject matter is absent from the target report `not_applicable` with a reason instead of a silent pass (see Statuses) |
 | `image` | trivy | planned |
 
-## Traffic audit (`traffic_audit.py`)
+## Traffic audit (the `traffic-audit-rs/` crate)
 
 An original egress-audit tool — no third-party proxy package. It is a
-small forward proxy written against the Python standard library (the
-`openssl` CLI is used only to mint a throwaway local CA), built to
-answer a different question from the scanners above: not "what is in
-the code" but "what does the running app actually send, and where".
+small forward proxy written in Rust, with TLS handled through the
+`openssl` CLI (a throwaway local CA, `s_server` for MITM
+termination, `s_client` for upstream connections), built to answer
+a different question from the scanners above: not "what is in the
+code" but "what does the running app actually send, and where".
 
 ```bash
+cargo build --release --manifest-path traffic-audit-rs/Cargo.toml
+
 # built-in self-check: a fake app talks to an allowed API and to an
 # unlisted tracker; only the tracker traffic is flagged
-python3 traffic_audit.py demo --out results/
+./traffic-audit-rs/target/release/traffic-audit demo --out results/
 
 # audit a real command (canaries arrive via SECUTE_CANARY_* env vars;
 # plant them in the app's test data / fixtures)
-python3 traffic_audit.py run --out results/ \
+./traffic-audit-rs/target/release/traffic-audit run --out results/ \
     --allow api.example.com --source /path/to/repo \
     -- python3 your_app.py
 ```
