@@ -42,7 +42,7 @@ from datetime import datetime
 
 IMAGE = "secute-scanner"
 HERE = os.path.dirname(os.path.abspath(__file__))
-HARNESS_VERSION = "0.7.1"
+HARNESS_VERSION = "0.7.2"
 REPORT_SCHEMA_VERSION = 2
 
 PROFILES = {
@@ -171,9 +171,17 @@ def build_scan_script(profile):
             "|| true"
         )
     if "gitleaks" in PROFILES[profile]:
+        # Scan the working tree ("dir"), not git history ("detect").
+        # detect silently succeeds with an empty report when the
+        # target is not a git repository — and inside the sandbox the
+        # target is a mount point, where git discovery stops at the
+        # filesystem boundary even for checkouts. That made every
+        # plain-directory scan report zero secrets (found in CI,
+        # 2026-12-02). The harness audits the code as given, so the
+        # working tree is the right scope anyway.
         lines.append(
-            "gitleaks detect --source /target --no-banner "
-            "--report-format json --report-path /out/gitleaks.json "
+            "gitleaks dir /target --no-banner "
+            "-f json -r /out/gitleaks.json "
             "> /out/gitleaks.log 2>&1; echo $? > /out/gitleaks.exit"
         )
     if "osv-scanner" in PROFILES[profile]:

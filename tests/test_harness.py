@@ -425,3 +425,13 @@ def test_run_container_uses_portable_docker_flags(monkeypatch, tmp_path):
     assert "seccomp" not in joined
     assert "no-new-privileges" in joined
     assert "--cap-drop" in joined
+
+
+def test_gitleaks_scans_the_working_tree_not_git_history():
+    """gitleaks "detect" silently returns an empty report outside a
+    git repository (and the sandbox target is a mount point, where
+    git discovery stops). The scan must use "dir" mode so a plain
+    directory target is actually scanned."""
+    script = seccheck.build_scan_script("repo")
+    assert "gitleaks dir /target" in script
+    assert "gitleaks detect" not in script
