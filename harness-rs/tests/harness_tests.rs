@@ -1215,3 +1215,114 @@ fn fix_run_end_to_end_marks_unverified_without_scanner() {
     assert_eq!(patched, "jinja2==2.11.3\n");
     assert!(out.join("fix-report.json").exists());
 }
+
+// ---------------------------------------------------------------------------
+// Code fix mode: proposal guards, verdicts, and the end-to-end
+// flow (docs/plan-code-fix.md). Without the scanner image the
+// honest end state is applied_unverified, never pattern_resolved.
+// ---------------------------------------------------------------------------
+
+const GOOD_DIFF: &str = "--- a/vuln.php\n+++ b/vuln.php\n@@ -1,3 +1,3 @@\n <?php\n-$html = '<pre>Hello ' . $_GET['name'] . '</pre>';\n+$html = '<pre>Hello ' . htmlspecialchars($_GET['name'], ENT_QUOTES, 'UTF-8') . '</pre>';\n echo $html;\n";
+
+#[test]
+fn code_fix_guards_reject_cheats_and_accept_honest_diff() {
+    assert!(h::check_proposal_guards(GOOD_DIFF, "vuln.php", 2).is_ok());
+    // suppression comment
+    let cheat = GOOD_DIFF.replace(
+        "htmlspecialchars($_GET['name'], ENT_QUOTES, 'UTF-8')",
+        "$_GET['name'] // nosemgrep",
+    );
+    assert!(h::check_proposal_guards(&cheat, "vuln.php", 2).is_err());
+    // another file
+    let other = GOOD_DIFF.replace("vuln.php", "other.php");
+    assert!(h::check_proposal_guards(&other, "vuln.php", 2).is_err());
+    // deletion only
+    let del = "--- a/vuln.php\n+++ b/vuln.php\n@@ -1,3 +1,2 @@\n <?php\n-$html = '<pre>Hello ' . $_GET['name'] . '</pre>';\n echo $html;\n";
+    assert!(h::check_proposal_guards(del, "vuln.php", 2).is_err());
+    // hunk far from the finding
+    let far = "--- a/vuln.php\n+++ b/vuln.php\n@@ -90,3 +90,3 @@\n <?php\n-$x = $_GET['a'];\n+$x = htmlspecialchars($_GET['a']);\n echo $x;\n";
+    assert!(h::check_proposal_guards(far, "vuln.php", 2).is_err());
+    // not a diff at all
+    assert!(h::check_proposal_guards("just prose", "vuln.php", 2).is_err());
+}
+
+#[test]
+fn code_fix_verdicts_from_counts() {
+    let report_with = |n: u64| {
+        let findings: Vec<Value> = (0..n)
+            .map(|_| json!({"rule": "r1", "file": "vuln.php", "line": 2}))
+            .collect();
+        json!({"tools": {"opengrep": {"status": "findings", "findings": findings}}})
+    };
+    let mk = |status: &str| h::FixAction {
+        kind: "code".into(),
+        file: "vuln.php".into(),
+        line: 2,
+        tool: "opengrep".into(),
+        vuln_id: "r1".into(),
+        package: "vuln.php".into(),
+        ecosystem: String::new(),
+        from_version: String::new(),
+        to_version: None,
+        status: status.into(),
+        detail: String::new(),
+    };
+    // gone -> pattern_resolved
+    let mut a = vec![mk("applied")];
+    h::apply_code_verdicts(&mut a, &report_with(1), &report_with(0));
+    assert_eq!(a[0].status, "pattern_resolved");
+    // still there -> still_present
+    let mut a = vec![mk("applied")];
+    h::apply_code_verdicts(&mut a, &report_with(1), &report_with(1));
+    assert_eq!(a[0].status, "still_present");
+    // growth anywhere -> regressed
+    let mut a = vec![mk("applied")];
+    h::apply_code_verdicts(&mut a, &report_with(1), &report_with(2));
+    assert_eq!(a[0].status, "regressed");
+}
+
+#[test]
+fn code_fix_run_end_to_end_marks_unverified_without_scanner() {
+    let target = temp_dir("codefix-target");
+    std::fs::write(
+        target.join("vuln.php"),
+        "<?php\n$html = '<pre>Hello ' . $_GET['name'] . '</pre>';\necho $html;\n",
+    )
+    .unwrap();
+    let report_path = target.join("report.json");
+    std::fs::write(
+        &report_path,
+        json!({"profile": "sast", "tools": {"opengrep": {"status": "findings", "findings": [
+            {"rule": "secute.php.security.xss.tainted-output", "file": "vuln.php", "line": 2, "severity": "high", "message": "tainted output"}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let props = temp_dir("codefix-proposals");
+    std::fs::write(props.join("fix.diff"), GOOD_DIFF).unwrap();
+    std::fs::write(
+        props.join("proposals.json"),
+        json!({"proposals": [
+            {"rule": "secute.php.security.xss.tainted-output", "file": "vuln.php", "line": 2, "diff": "fix.diff"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let out = temp_dir("codefix-out");
+    let outcome = h::run_fix_code(&target, &report_path, &out, &props);
+    assert_eq!(outcome.exit_code, 0);
+    let doc = &outcome.report;
+    assert_eq!(doc["mode"], "code");
+    let action = &doc["actions"][0];
+    assert_eq!(action["kind"], "code");
+    assert_eq!(
+        action["status"], "applied_unverified",
+        "without a re-scan, pattern_resolved must not be claimed"
+    );
+    let patched = std::fs::read_to_string(out.join("patched/vuln.php")).unwrap();
+    assert!(patched.contains("htmlspecialchars"), "{patched}");
+    let original = std::fs::read_to_string(target.join("vuln.php")).unwrap();
+    assert!(!original.contains("htmlspecialchars"), "original untouched");
+    let patch = std::fs::read_to_string(out.join("patch.diff")).unwrap();
+    assert!(patch.contains("htmlspecialchars"), "{patch}");
+}

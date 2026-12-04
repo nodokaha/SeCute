@@ -49,7 +49,7 @@ fi
 
 echo
 echo "== step 3: scanner image + positive-control scan"
-if command -v docker >/dev/null 2>&1; then
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     if docker build -f harness/Dockerfile.scanner \
             -t secute-scanner harness \
         && cargo build --release --manifest-path harness-rs/Cargo.toml \

@@ -2661,6 +2661,9 @@ fn fix_key(ecosystem: &str, package: &str, vuln_id: &str) -> (String, String, St
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FixAction {
+    pub kind: String,
+    pub file: String,
+    pub line: u64,
     pub tool: String,
     pub vuln_id: String,
     pub package: String,
@@ -2674,6 +2677,11 @@ pub struct FixAction {
 impl FixAction {
     pub fn to_value(&self) -> Value {
         let mut m = Map::new();
+        m.insert("kind".into(), Value::String(self.kind.clone()));
+        if self.kind == "code" {
+            m.insert("file".into(), Value::String(self.file.clone()));
+            m.insert("line".into(), Value::from(self.line));
+        }
         m.insert("tool".into(), Value::String(self.tool.clone()));
         m.insert("id".into(), Value::String(self.vuln_id.clone()));
         m.insert("package".into(), Value::String(self.package.clone()));
@@ -2719,6 +2727,9 @@ pub fn plan_fixes(report: &Value) -> Vec<FixAction> {
                 let from = fix_str(f, "version");
                 let eco = fix_ecosystem(&fix_str(f, "ecosystem"));
                 let mut action = FixAction {
+                    kind: "dependency".into(),
+                    file: String::new(),
+                    line: 0,
                     tool: tool.clone(),
                     vuln_id: fix_str(f, "id"),
                     package: fix_str(f, "package"),
@@ -3211,6 +3222,581 @@ pub fn run_fix(
         serde_json::to_string_pretty(&doc).unwrap_or_default(),
     );
     let bad = count("still_present") + count("edit_failed");
+    let exit_code = if workspace_error.is_some() || bad > 0 {
+        1
+    } else {
+        0
+    };
+    FixOutcome {
+        report: doc,
+        exit_code,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fix mode — code fixes (design: docs/plan-code-fix.md).
+//
+// Proposals arrive as unified diffs through a file intake (an LLM
+// proposer can be attached behind the same intake later). The
+// harness is the verifier, not the author: mechanical guards
+// reject cheats, the diff is applied to the copy only, and a fix
+// is called pattern_resolved only when a sast re-scan shows the
+// finding gone and nothing new appeared. pattern_resolved does
+// NOT claim the code is semantically correct — the harness never
+// executes target code, so the human reviewer stays the
+// semantic check.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Proposal {
+    pub rule: String,
+    pub file: String,
+    pub line: u64,
+    pub diff_text: String,
+}
+
+/// Load proposals from a directory holding proposals.json:
+/// {"proposals": [{"rule", "file", "line", "diff"}]} where diff
+/// is the name of a unified-diff file in the same directory.
+pub fn load_proposals(dir: &Path) -> Result<Vec<Proposal>, String> {
+    let manifest = std::fs::read_to_string(dir.join("proposals.json"))
+        .map_err(|e| format!("proposals.json unreadable: {e}"))?;
+    let doc: Value =
+        serde_json::from_str(&manifest).map_err(|e| format!("proposals.json: {e}"))?;
+    let mut out = Vec::new();
+    for p in doc
+        .get("proposals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let diff_name = fix_str(&p, "diff");
+        let diff_text = std::fs::read_to_string(dir.join(&diff_name))
+            .map_err(|e| format!("proposal diff {diff_name} unreadable: {e}"))?;
+        out.push(Proposal {
+            rule: fix_str(&p, "rule"),
+            file: fix_str(&p, "file"),
+            line: p.get("line").and_then(Value::as_u64).unwrap_or(0),
+            diff_text,
+        });
+    }
+    Ok(out)
+}
+
+struct DiffInfo {
+    files: Vec<String>,
+    hunks: Vec<(u64, u64, usize, usize)>, // new_start, new_len, added, removed
+    added_lines: Vec<String>,
+    added_total: usize,
+    removed_total: usize,
+    removed_noncomment: usize,
+    added_noncomment: usize,
+}
+
+fn is_comment_or_blank(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty()
+        || t.starts_with("//")
+        || t.starts_with('#')
+        || t.starts_with("/*")
+        || t.starts_with('*')
+        || t.starts_with("<!--")
+}
+
+fn parse_diff(text: &str) -> DiffInfo {
+    let mut info = DiffInfo {
+        files: Vec::new(),
+        hunks: Vec::new(),
+        added_lines: Vec::new(),
+        added_total: 0,
+        removed_total: 0,
+        removed_noncomment: 0,
+        added_noncomment: 0,
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let f = rest.trim().to_string();
+            if !info.files.contains(&f) {
+                info.files.push(f);
+            }
+        } else if let Some(rest) = line.strip_prefix("--- a/") {
+            let f = rest.trim().to_string();
+            if !info.files.contains(&f) {
+                info.files.push(f);
+            }
+        } else if line.starts_with("@@") {
+            // @@ -a,b +c,d @@
+            let mut new_start = 0u64;
+            let mut new_len = 1u64;
+            if let Some(plus) = line.split('+').nth(1) {
+                let spec = plus.split(|c: char| c == ' ' || c == '@').next().unwrap_or("");
+                let mut it = spec.split(',');
+                new_start = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                new_len = it.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+            }
+            info.hunks.push((new_start, new_len, 0, 0));
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            let content = &line[1..];
+            info.added_total += 1;
+            if !is_comment_or_blank(content) {
+                info.added_noncomment += 1;
+            }
+            info.added_lines.push(content.to_string());
+            if let Some(h) = info.hunks.last_mut() {
+                h.2 += 1;
+            }
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            let content = &line[1..];
+            info.removed_total += 1;
+            if !is_comment_or_blank(content) {
+                info.removed_noncomment += 1;
+            }
+            if let Some(h) = info.hunks.last_mut() {
+                h.3 += 1;
+            }
+        }
+    }
+    info
+}
+
+/// The mechanical guards of docs/plan-code-fix.md. Ok(()) when the
+/// proposal may be applied; Err(reason) when it is rejected. The
+/// guards are a coarse gate, not a proof: they stop suppression
+/// cheats, deletion-only "fixes", out-of-scope edits and oversize
+/// rewrites — they cannot judge meaning.
+pub fn check_proposal_guards(
+    diff_text: &str,
+    finding_file: &str,
+    finding_line: u64,
+) -> Result<(), String> {
+    let info = parse_diff(diff_text);
+    if info.files.is_empty() || info.hunks.is_empty() {
+        return Err("not a parseable unified diff".into());
+    }
+    // 1. suppression cheats and comment-only changes
+    for l in &info.added_lines {
+        let low = l.to_lowercase();
+        if low.contains("nosemgrep")
+            || low.contains("opengrep: ignore")
+            || low.contains("semgrep: ignore")
+            || low.contains("secute: ignore")
+        {
+            return Err("adds a scanner suppression comment".into());
+        }
+    }
+    if info.added_noncomment == 0 {
+        return Err("comment-only or blank change".into());
+    }
+    // 2. deletion-only hunks / net deletion bound
+    for (_, _, added, _) in &info.hunks {
+        if *added == 0 {
+            return Err("a hunk deletes without adding".into());
+        }
+    }
+    if info.removed_noncomment > info.added_noncomment + 4 {
+        return Err("net deletion of code exceeds the bound".into());
+    }
+    // 3. scope: exactly the flagged file
+    if info.files.len() != 1 || info.files[0] != finding_file {
+        return Err(format!(
+            "diff touches {:?}, expected only {finding_file}",
+            info.files
+        ));
+    }
+    // 4. size bound
+    if info.added_total + info.removed_total > 60 {
+        return Err("diff exceeds the 60-line bound".into());
+    }
+    // 5. every hunk overlaps the finding's context window (±25)
+    let lo = finding_line.saturating_sub(25);
+    let hi = finding_line + 25;
+    for (start, len, _, _) in &info.hunks {
+        let end = start + len.saturating_sub(1);
+        if *start > hi || end < lo {
+            return Err("a hunk lies outside the finding's context window".into());
+        }
+    }
+    Ok(())
+}
+
+/// Plan code-fix actions from a report's opengrep findings,
+/// matched against the supplied proposals by (rule, file, line).
+pub fn plan_code_fixes(report: &Value, proposals: &[Proposal]) -> Vec<FixAction> {
+    let mut actions = Vec::new();
+    let findings = report
+        .get("tools")
+        .and_then(|t| t.get("opengrep"))
+        .and_then(|t| t.get("findings"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for f in &findings {
+        let rule = fix_str(f, "rule");
+        let file = fix_str(f, "file");
+        let line = f.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let matched = proposals
+            .iter()
+            .any(|p| p.rule == rule && p.file == file && p.line == line);
+        actions.push(FixAction {
+            kind: "code".into(),
+            file: file.clone(),
+            line,
+            tool: "opengrep".into(),
+            vuln_id: rule,
+            package: file,
+            ecosystem: String::new(),
+            from_version: String::new(),
+            to_version: None,
+            status: if matched {
+                "proposed".into()
+            } else {
+                "no_proposal".into()
+            },
+            detail: if matched {
+                String::new()
+            } else {
+                "no proposal supplied for this finding".into()
+            },
+        });
+    }
+    actions
+}
+
+fn sast_counts(report: &Value) -> Vec<((String, String), u64)> {
+    let mut counts: Vec<((String, String), u64)> = Vec::new();
+    let findings = report
+        .get("tools")
+        .and_then(|t| t.get("opengrep"))
+        .and_then(|t| t.get("findings"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for f in &findings {
+        let key = (fix_str(f, "rule"), fix_str(f, "file"));
+        if let Some(e) = counts.iter_mut().find(|(k, _)| *k == key) {
+            e.1 += 1;
+        } else {
+            counts.push((key, 1));
+        }
+    }
+    counts
+}
+
+/// Decide code-fix verdicts from the before/after sast finding
+/// counts. Any growth anywhere (a pair's count up, or a new pair)
+/// is a regression for the whole run: v1 applies proposals as a
+/// set, so the set answers for it.
+pub fn apply_code_verdicts(
+    actions: &mut [FixAction],
+    orig_report: &Value,
+    rescan_report: &Value,
+) {
+    let orig = sast_counts(orig_report);
+    let new = sast_counts(rescan_report);
+    let count_of = |v: &Vec<((String, String), u64)>, rule: &str, file: &str| -> u64 {
+        v.iter()
+            .find(|(k, _)| k.0 == rule && k.1 == file)
+            .map(|e| e.1)
+            .unwrap_or(0)
+    };
+    let regressed = new.iter().any(|(k, c)| *c > count_of(&orig, &k.0, &k.1));
+    // Precompute how many applied actions target each (rule, file):
+    // the count must drop by at least that many for all of them to
+    // count as resolved.
+    let mut applied_counts: Vec<((String, String), u64)> = Vec::new();
+    for a in actions.iter().filter(|a| a.status == "applied") {
+        let key = (a.vuln_id.clone(), a.file.clone());
+        if let Some(e) = applied_counts.iter_mut().find(|(k, _)| *k == key) {
+            e.1 += 1;
+        } else {
+            applied_counts.push((key, 1));
+        }
+    }
+    for a in actions.iter_mut().filter(|a| a.status == "applied") {
+        if regressed {
+            a.status = "regressed".into();
+            a.detail = "the re-scan reports more findings than before".into();
+            continue;
+        }
+        let before = count_of(&orig, &a.vuln_id, &a.file);
+        let after = count_of(&new, &a.vuln_id, &a.file);
+        let applied_here = applied_counts
+            .iter()
+            .find(|(k, _)| k.0 == a.vuln_id && k.1 == a.file)
+            .map(|e| e.1)
+            .unwrap_or(0);
+        if before - after >= applied_here {
+            a.status = "pattern_resolved".into();
+        } else {
+            a.status = "still_present".into();
+        }
+    }
+}
+
+/// Run the code-fix flow (proposals from a directory). Writes the
+/// same workspace layout as dependency fix mode; the fix-report
+/// carries kind="code" actions and code status vocabulary.
+pub fn run_fix_code(
+    target: &Path,
+    source_report_path: &Path,
+    out_dir: &Path,
+    proposals_dir: &Path,
+) -> FixOutcome {
+    let raw = match std::fs::read_to_string(source_report_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!(
+                "fix: cannot read report {}: {e}",
+                source_report_path.display()
+            );
+            return FixOutcome {
+                report: Value::Null,
+                exit_code: 2,
+            };
+        }
+    };
+    let report: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fix: report is not valid JSON: {e}");
+            return FixOutcome {
+                report: Value::Null,
+                exit_code: 2,
+            };
+        }
+    };
+    let proposals = match load_proposals(proposals_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("fix: {e}");
+            return FixOutcome {
+                report: Value::Null,
+                exit_code: 2,
+            };
+        }
+    };
+    let mut actions = plan_code_fixes(&report, &proposals);
+    let _ = std::fs::create_dir_all(out_dir);
+    let original = out_dir.join("original");
+    let patched = out_dir.join("patched");
+    let mut workspace_error: Option<String> = None;
+    if let Err(e) = copy_tree(target, &original).and_then(|_| copy_tree(target, &patched)) {
+        workspace_error = Some(format!("copying the target failed: {e}"));
+    }
+
+    // Guards, then apply. One diff can answer several findings
+    // (e.g. a tainted fragment assignment and the echo of that
+    // fragment are two findings of one rule in one file): an
+    // identical diff is applied once, and every action it answers
+    // is marked applied.
+    let mut edited = 0usize;
+    let mut applied_diffs: Vec<String> = Vec::new();
+    if workspace_error.is_none() {
+        for i in 0..actions.len() {
+            if actions[i].status != "proposed" {
+                continue;
+            }
+            let proposal = proposals.iter().find(|p| {
+                p.rule == actions[i].vuln_id
+                    && p.file == actions[i].file
+                    && p.line == actions[i].line
+            });
+            let proposal = match proposal {
+                Some(p) => p.clone(),
+                None => continue,
+            };
+            if let Err(reason) =
+                check_proposal_guards(&proposal.diff_text, &actions[i].file, actions[i].line)
+            {
+                actions[i].status = "rejected_by_guard".into();
+                actions[i].detail = reason;
+                continue;
+            }
+            if applied_diffs.contains(&proposal.diff_text) {
+                actions[i].status = "applied".into();
+                continue;
+            }
+            let diff_path = out_dir.join("proposal.diff");
+            let _ = std::fs::write(&diff_path, &proposal.diff_text);
+            let applied = Command::new("git")
+                .args(["apply", "--whitespace=nowarn"])
+                .arg(&diff_path)
+                .current_dir(&patched)
+                .output();
+            match applied {
+                Ok(o) if o.status.success() => {
+                    actions[i].status = "applied".into();
+                    applied_diffs.push(proposal.diff_text.clone());
+                    edited += 1;
+                }
+                Ok(o) => {
+                    actions[i].status = "apply_failed".into();
+                    actions[i].detail = format!(
+                        "git apply: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    );
+                }
+                Err(e) => {
+                    actions[i].status = "apply_failed".into();
+                    actions[i].detail = format!("git apply failed to start: {e}");
+                }
+            }
+        }
+    }
+
+    // Patch (against the pristine copy).
+    let mut patch_status = "not_generated".to_string();
+    if edited > 0 {
+        match make_patch(out_dir) {
+            Ok(text) => {
+                let _ = std::fs::write(out_dir.join("patch.diff"), &text);
+                patch_status = if text.trim().is_empty() {
+                    "empty".into()
+                } else {
+                    "written".into()
+                };
+            }
+            Err(e) => patch_status = format!("error: {e}"),
+        }
+    }
+
+    // Verification by sast re-scan.
+    let mut verification = Map::new();
+    let any_applied = actions.iter().any(|a| a.status == "applied");
+    if !any_applied {
+        verification.insert("status".into(), Value::String("skipped".into()));
+        verification.insert(
+            "detail".into(),
+            Value::String("no proposals were applied".into()),
+        );
+    } else if !scanner_image_present() {
+        verification.insert("status".into(), Value::String("skipped".into()));
+        verification.insert(
+            "detail".into(),
+            Value::String(
+                "scanner image is not available; fixes are applied but unverified"
+                    .into(),
+            ),
+        );
+        for a in actions.iter_mut().filter(|a| a.status == "applied") {
+            a.status = "applied_unverified".into();
+        }
+    } else {
+        let rescan_dir = out_dir.join("rescan");
+        let _ = std::fs::create_dir_all(&rescan_dir);
+        let patched_str = patched.to_string_lossy().into_owned();
+        let rescan_str = rescan_dir.to_string_lossy().into_owned();
+        let started = now_iso_seconds();
+        let (code, log, timed_out) =
+            run_container(&patched_str, &rescan_str, "sast", "none", 900);
+        let _ = std::fs::write(rescan_dir.join("container.log"), &log);
+        let prov = build_provenance(
+            &rescan_dir,
+            &patched_str,
+            "sast",
+            "none",
+            900,
+            &started,
+            &now_iso_seconds(),
+        );
+        let rescan = normalize(
+            &rescan_dir,
+            &patched_str,
+            "sast",
+            code,
+            &log,
+            timed_out,
+            Some(prov),
+        );
+        let opengrep_status = rescan
+            .get("tools")
+            .and_then(|t| t.get("opengrep"))
+            .and_then(|t| t.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("missing");
+        if opengrep_status == "findings" || opengrep_status == "passed" {
+            apply_code_verdicts(&mut actions, &report, &rescan);
+            verification.insert("status".into(), Value::String("verified".into()));
+            verification.insert(
+                "profile".into(),
+                Value::String("sast".into()),
+            );
+            verification.insert(
+                "rescan_report".into(),
+                Value::String(
+                    rescan_dir
+                        .join("report.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+        } else {
+            verification.insert("status".into(), Value::String("error".into()));
+            verification.insert(
+                "detail".into(),
+                Value::String(format!(
+                    "opengrep did not run cleanly in the re-scan (status: {opengrep_status}); absence would prove nothing"
+                )),
+            );
+            for a in actions.iter_mut().filter(|a| a.status == "applied") {
+                a.status = "applied_unverified".into();
+            }
+        }
+    }
+
+    let count = |s: &str| actions.iter().filter(|a| a.status == s).count() as u64;
+    let mut summary = Map::new();
+    for s in [
+        "pattern_resolved",
+        "still_present",
+        "regressed",
+        "rejected_by_guard",
+        "proposal_invalid",
+        "apply_failed",
+        "no_proposal",
+        "applied_unverified",
+    ] {
+        summary.insert(s.into(), Value::from(count(s)));
+    }
+    summary.insert("total_actions".into(), Value::from(actions.len() as u64));
+    let mut src = Map::new();
+    src.insert(
+        "report".into(),
+        Value::String(source_report_path.to_string_lossy().into_owned()),
+    );
+    src.insert(
+        "sha256".into(),
+        Value::String(sha256_file(source_report_path)),
+    );
+    let mut doc = Map::new();
+    doc.insert(
+        "schema_version".into(),
+        Value::from(FIX_REPORT_SCHEMA_VERSION),
+    );
+    doc.insert("kind".into(), Value::String("secute-fix-report".into()));
+    doc.insert("mode".into(), Value::String("code".into()));
+    doc.insert("created_at".into(), Value::String(now_iso_seconds()));
+    doc.insert(
+        "target".into(),
+        Value::String(target.to_string_lossy().into_owned()),
+    );
+    doc.insert("source".into(), Value::Object(src));
+    doc.insert("summary".into(), Value::Object(summary));
+    doc.insert(
+        "actions".into(),
+        Value::Array(actions.iter().map(|a| a.to_value()).collect()),
+    );
+    doc.insert("patch".into(), Value::String(patch_status));
+    if let Some(e) = &workspace_error {
+        doc.insert("workspace_error".into(), Value::String(e.clone()));
+    }
+    doc.insert("verification".into(), Value::Object(verification));
+    let doc = Value::Object(doc);
+    let _ = std::fs::write(
+        out_dir.join("fix-report.json"),
+        serde_json::to_string_pretty(&doc).unwrap_or_default(),
+    );
+    let bad = count("still_present") + count("regressed") + count("apply_failed");
     let exit_code = if workspace_error.is_some() || bad > 0 {
         1
     } else {

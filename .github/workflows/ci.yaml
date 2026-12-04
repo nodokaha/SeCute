@@ -65,3 +65,17 @@ jobs:
         run: python3 scripts/assert_fix_control.py
              fix-results/*/fix-report.json
              fix-results/*/patch.diff
+      - name: Scan the code-fix-control sample (sast profile)
+        run: ./harness-rs/target/release/seccheck run
+             --target examples/code-fix-control
+             --profile sast --out code-fix-scan
+      - name: Run the code-fix flow with the canned proposal
+        run: ./harness-rs/target/release/seccheck fix
+             --target examples/code-fix-control
+             --report code-fix-scan/*/report.json
+             --proposals examples/code-fix-control/proposals
+             --out code-fix-results
+      - name: Assert the code fix was applied and verified
+        run: python3 scripts/assert_code_fix_control.py
+             code-fix-results/*/fix-report.json
+             code-fix-results/*/patch.diff

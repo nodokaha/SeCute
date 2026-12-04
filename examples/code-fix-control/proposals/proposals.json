@@ -1,0 +1,16 @@
+{
+  "proposals": [
+    {
+      "rule": "secute.php.security.xss.tainted-output",
+      "file": "vuln.php",
+      "line": 2,
+      "diff": "fix.diff"
+    },
+    {
+      "rule": "secute.php.security.xss.tainted-output",
+      "file": "vuln.php",
+      "line": 3,
+      "diff": "fix.diff"
+    }
+  ]
+}

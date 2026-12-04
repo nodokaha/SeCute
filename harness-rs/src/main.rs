@@ -32,12 +32,12 @@ enum Command {
         #[arg(long, default_value_t = 900)]
         timeout: u64,
     },
-    /// Apply dependency fixes from a previous report to a copy of
-    /// the target (Phase 1: version bumps in requirements.txt).
-    /// The original target is never modified; the outputs are the
-    /// patched copy, a unified patch, and fix-report.json whose
-    /// per-finding statuses only claim "fixed" after a re-scan
-    /// verifies the finding is gone.
+    /// Apply fixes from a previous report to a copy of the target.
+    /// Default mode: dependency version bumps (Phase 1). With
+    /// --proposals: code fixes from supplied unified diffs,
+    /// verified by a sast re-scan (docs/plan-code-fix.md). The
+    /// original target is never modified; the outputs are the
+    /// patched copy, a unified patch, and fix-report.json.
     Fix {
         /// Target directory (a copy is patched, never the original)
         #[arg(long)]
@@ -48,6 +48,9 @@ enum Command {
         /// Output base directory (a timestamped subdirectory is created)
         #[arg(long, default_value = "fix-results")]
         out: String,
+        /// Code-fix mode: directory holding proposals.json + diffs
+        #[arg(long)]
+        proposals: Option<PathBuf>,
     },
 }
 
@@ -78,7 +81,12 @@ fn harness_dir(exe_dir: &Path) -> PathBuf {
     candidates[2].clone()
 }
 
-fn run_fix_cli(target_raw: &str, report_path: &Path, out: &str) -> ! {
+fn run_fix_cli(
+    target_raw: &str,
+    report_path: &Path,
+    out: &str,
+    proposals: Option<&Path>,
+) -> ! {
     let target = abspath(target_raw);
     if !target.is_dir() {
         eprintln!("target is not a directory: {}", target.display());
@@ -87,7 +95,10 @@ fn run_fix_cli(target_raw: &str, report_path: &Path, out: &str) -> ! {
     let stamp = h::now_stamp();
     let out_dir = abspath(out).join(&stamp);
     let _ = std::fs::create_dir_all(&out_dir);
-    let outcome = h::run_fix(&target, report_path, &out_dir);
+    let outcome = match proposals {
+        Some(dir) => h::run_fix_code(&target, report_path, &out_dir, dir),
+        None => h::run_fix(&target, report_path, &out_dir),
+    };
     if outcome.report.is_null() {
         std::process::exit(outcome.exit_code);
     }
@@ -101,13 +112,22 @@ fn run_fix_cli(target_raw: &str, report_path: &Path, out: &str) -> ! {
     }
     if let Some(actions) = report["actions"].as_array() {
         for a in actions {
-            let mut line = format!(
-                "  {} {} {} -> {}",
-                a["package"].as_str().unwrap_or(""),
-                a["from_version"].as_str().unwrap_or(""),
-                a["id"].as_str().unwrap_or(""),
-                a["to_version"].as_str().unwrap_or("-"),
-            );
+            let mut line = if a["kind"].as_str() == Some("code") {
+                format!(
+                    "  {}:{} {}",
+                    a["file"].as_str().unwrap_or(""),
+                    a["line"].as_u64().unwrap_or(0),
+                    a["id"].as_str().unwrap_or(""),
+                )
+            } else {
+                format!(
+                    "  {} {} {} -> {}",
+                    a["package"].as_str().unwrap_or(""),
+                    a["from_version"].as_str().unwrap_or(""),
+                    a["id"].as_str().unwrap_or(""),
+                    a["to_version"].as_str().unwrap_or("-"),
+                )
+            };
             line += &format!(" [{}]", a["status"].as_str().unwrap_or(""));
             if let Some(d) = a["detail"].as_str() {
                 if !d.is_empty() {
@@ -118,15 +138,27 @@ fn run_fix_cli(target_raw: &str, report_path: &Path, out: &str) -> ! {
         }
     }
     let s = &report["summary"];
-    println!(
-        "fixed: {}, still present: {}, unverified: {}, no fix: {}, unsupported: {}, edit failed: {}",
-        s["fixed"].as_u64().unwrap_or(0),
-        s["still_present"].as_u64().unwrap_or(0),
-        s["applied_unverified"].as_u64().unwrap_or(0),
-        s["no_fix_available"].as_u64().unwrap_or(0),
-        s["unsupported"].as_u64().unwrap_or(0),
-        s["edit_failed"].as_u64().unwrap_or(0),
-    );
+    if report["mode"].as_str() == Some("code") {
+        println!(
+            "pattern resolved: {}, still present: {}, regressed: {}, guard-rejected: {}, no proposal: {}, unverified: {}",
+            s["pattern_resolved"].as_u64().unwrap_or(0),
+            s["still_present"].as_u64().unwrap_or(0),
+            s["regressed"].as_u64().unwrap_or(0),
+            s["rejected_by_guard"].as_u64().unwrap_or(0),
+            s["no_proposal"].as_u64().unwrap_or(0),
+            s["applied_unverified"].as_u64().unwrap_or(0),
+        );
+    } else {
+        println!(
+            "fixed: {}, still present: {}, unverified: {}, no fix: {}, unsupported: {}, edit failed: {}",
+            s["fixed"].as_u64().unwrap_or(0),
+            s["still_present"].as_u64().unwrap_or(0),
+            s["applied_unverified"].as_u64().unwrap_or(0),
+            s["no_fix_available"].as_u64().unwrap_or(0),
+            s["unsupported"].as_u64().unwrap_or(0),
+            s["edit_failed"].as_u64().unwrap_or(0),
+        );
+    }
     std::process::exit(outcome.exit_code);
 }
 
@@ -136,9 +168,10 @@ fn main() {
         target,
         report,
         out,
+        proposals,
     } = &cli.command
     {
-        run_fix_cli(target, report, out);
+        run_fix_cli(target, report, out, proposals.as_deref());
     }
     let (target_raw, profile, out, network, timeout) = match cli.command {
         Command::Run {

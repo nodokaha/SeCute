@@ -64,6 +64,23 @@ CI runs the whole loop against `examples/fix-control` (a planted
 vulnerable pin next to a clean companion) and asserts the shape
 of an honest fix with `scripts/assert_fix_control.py`.
 
+Code findings (SAST) are handled in the same command with
+`--proposals <dir>` (design: `docs/plan-code-fix.md`). Proposals
+are unified diffs supplied from outside the harness — a directory
+with `proposals.json` mapping (rule, file, line) to diff files;
+an LLM proposer can be attached behind the same intake later.
+The harness guards each diff mechanically (no suppression
+comments, no deletion-only hunks, only the flagged file, size
+and context-window bounds), applies it to the copy, and verifies
+with a `sast` re-scan. The success status is deliberately weaker
+than the dependency one: `pattern_resolved` means the flagged
+pattern is gone and nothing new appeared — it does **not** claim
+the code is semantically correct, and the harness never executes
+target code, so human review of the patch remains the semantic
+check. CI exercises this deterministically against
+`examples/code-fix-control` with a canned proposal
+(`scripts/assert_code_fix_control.py`).
+
 ## Profiles
 
 | profile | tools | notes |
