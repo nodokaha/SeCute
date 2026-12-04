@@ -55,10 +55,11 @@ docker build -f harness/Dockerfile.scanner -t secute-scanner harness
 
 | profile | tools | 内容 |
 |---|---|---|
-| `repo` | gitleaks, osv-scanner | 秘密情報の混入（git 履歴を含む）と、依存関係の既知脆弱性 |
+| `repo` | gitleaks, osv-scanner, sca-manifest | 秘密情報の混入（git 履歴を含む）と、依存関係の既知脆弱性。ロックファイルが無い場合は sca-manifest がマニフェストの exact ピンを補助的に照合する |
 | `sbom` | syft, grype | SBOM（部品表）を生成して脆弱性 DB と照合。ロックファイルやバージョン固定された依存宣言が必要 |
 | `sast` | opengrep | 自コードの静的解析（Semgrep 互換ルール）。ルールは版固定でイメージに同梱し、完全オフラインで実行 |
 | `iac` | trivy（config スキャン） | Terraform や Dockerfile などの構成ファイルの設定ミス。チェック集はイメージに同梱し、完全オフラインで実行 |
+| `ci` | zizmor | GitHub Actions ワークフローの監査（アクションの版固定、権限、テンプレートインジェクション等）。完全オフラインで実行 |
 
 結果の読み方・安全特性の詳細は [harness/README.md](harness/README.md) を参照。
 
