@@ -1114,3 +1114,104 @@ fn inventory_parses_cargo_and_gradle_manifests() {
     assert!(purls.contains(&"pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"));
     assert!(purls.contains(&"pkg:maven/com.google.guava/guava@31.1-jre"));
 }
+
+// ---------------------------------------------------------------------------
+// Fix mode (Phase 1): planning, the requirements.txt editor, and
+// the end-to-end flow. The re-scan cannot run here (no scanner
+// image in the test environment), so the honest end state is
+// applied_unverified — never "fixed".
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fix_version_compare_orders_dotted_versions() {
+    use std::cmp::Ordering::*;
+    assert_eq!(h::compare_versions("2.11.3", "2.10"), Greater);
+    assert_eq!(h::compare_versions("2.10.1", "2.10"), Greater);
+    assert_eq!(h::compare_versions("2.10", "2.10.0"), Equal);
+    assert_eq!(h::compare_versions("1.9", "1.10"), Less);
+    assert_eq!(h::compare_versions("3.0", "3.0"), Equal);
+}
+
+#[test]
+fn fix_plan_groups_by_package_and_marks_statuses() {
+    let report = json!({"profile": "sbom", "tools": {"grype": {"status": "findings", "findings": [
+        {"id": "CVE-1", "package": "jinja2", "version": "2.10", "ecosystem": "python", "fix_versions": ["2.10.1"]},
+        {"id": "CVE-2", "package": "jinja2", "version": "2.10", "ecosystem": "python", "fix_versions": ["2.11.3"]},
+        {"id": "CVE-3", "package": "leftpad", "version": "1.0", "ecosystem": "npm", "fix_versions": ["1.1.0"]},
+        {"id": "CVE-4", "package": "oldpkg", "version": "0.9", "ecosystem": "python", "fix_versions": []},
+        {"id": "CVE-5", "package": "nofixdata", "version": "1.0", "ecosystem": "python"}
+    ]}}});
+    let actions = h::plan_fixes(&report);
+    assert_eq!(actions.len(), 4, "findings without fix_versions are not actions");
+    let by_id = |id: &str| actions.iter().find(|a| a.vuln_id == id).unwrap();
+    assert_eq!(by_id("CVE-1").status, "planned");
+    assert_eq!(by_id("CVE-1").to_version.as_deref(), Some("2.10.1"));
+    assert_eq!(by_id("CVE-3").status, "unsupported");
+    assert_eq!(by_id("CVE-4").status, "no_fix_available");
+    assert_eq!(
+        h::fix_target_version(&actions, "jinja2", "python").as_deref(),
+        Some("2.11.3"),
+        "the package must reach the highest required fix"
+    );
+}
+
+#[test]
+fn fix_edit_requirements_rewrites_only_the_pin() {
+    let dir = temp_dir("fix-edit");
+    std::fs::write(
+        dir.join("requirements.txt"),
+        "# a comment\njinja2==2.10\nflask>=1.0\nsix==1.16.0 ; python_version >= \"3.0\"\n",
+    )
+    .unwrap();
+    let detail = h::edit_requirements_txt(&dir, "Jinja2", "2.11.3").unwrap();
+    assert!(detail.contains("2.10 -> 2.11.3"), "{detail}");
+    h::edit_requirements_txt(&dir, "six", "1.17.0").unwrap();
+    let text = std::fs::read_to_string(dir.join("requirements.txt")).unwrap();
+    assert!(text.contains("jinja2==2.11.3"), "{text}");
+    assert!(text.contains("flask>=1.0"), "other lines untouched: {text}");
+    assert!(
+        text.contains("six==1.17.0 ; python_version"),
+        "environment marker preserved: {text}"
+    );
+    assert!(
+        h::edit_requirements_txt(&dir, "flask", "2.0").is_err(),
+        "a non-exact pin is not silently rewritten"
+    );
+    assert!(h::edit_requirements_txt(&dir, "missing", "1.0").is_err());
+}
+
+#[test]
+fn fix_run_end_to_end_marks_unverified_without_scanner() {
+    let target = temp_dir("fix-e2e-target");
+    std::fs::write(target.join("requirements.txt"), "jinja2==2.10\n").unwrap();
+    let report_path = target.join("report.json");
+    std::fs::write(
+        &report_path,
+        json!({"profile": "sbom", "tools": {"grype": {"status": "findings", "findings": [
+            {"id": "CVE-2", "package": "jinja2", "version": "2.10", "ecosystem": "python", "fix_versions": ["2.11.3"]}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let out = temp_dir("fix-e2e-out");
+    let outcome = h::run_fix(&target, &report_path, &out);
+    assert_eq!(outcome.exit_code, 0);
+    let doc = &outcome.report;
+    assert_eq!(doc["kind"], "secute-fix-report");
+    let action = &doc["actions"][0];
+    assert_eq!(action["package"], "jinja2");
+    assert_eq!(action["to_version"], "2.11.3");
+    assert_eq!(
+        action["status"], "applied_unverified",
+        "without a re-scan, fixed must not be claimed"
+    );
+    let patch = std::fs::read_to_string(out.join("patch.diff")).unwrap();
+    assert!(patch.contains("+jinja2==2.11.3"), "{patch}");
+    assert!(patch.contains("-jinja2==2.10"), "{patch}");
+    let original = std::fs::read_to_string(target.join("requirements.txt")).unwrap();
+    assert_eq!(original, "jinja2==2.10\n", "the original target is never modified");
+    let patched =
+        std::fs::read_to_string(out.join("patched/requirements.txt")).unwrap();
+    assert_eq!(patched, "jinja2==2.11.3\n");
+    assert!(out.join("fix-report.json").exists());
+}

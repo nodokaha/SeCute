@@ -52,3 +52,16 @@ jobs:
       - name: Assert the planted problems were detected
         run: python3 scripts/assert_positive_control.py
              ci-results/*/report.json
+      - name: Scan the fix-control sample (sbom profile)
+        run: ./harness-rs/target/release/seccheck run
+             --target examples/fix-control
+             --profile sbom --out fix-scan
+      - name: Run the fix flow on the fix-control sample
+        run: ./harness-rs/target/release/seccheck fix
+             --target examples/fix-control
+             --report fix-scan/*/report.json
+             --out fix-results
+      - name: Assert the fix was applied and verified
+        run: python3 scripts/assert_fix_control.py
+             fix-results/*/fix-report.json
+             fix-results/*/patch.diff

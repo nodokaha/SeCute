@@ -1,0 +1,6 @@
+# PLANTED FIX CONTROL for the seccheck fix flow (Phase 1).
+# jinja2 2.10 has known vulnerabilities with fixed versions
+# (the fix flow must bump this pin and verify by re-scan).
+# six 1.16.0 is the clean companion: no fix may touch it.
+jinja2==2.10
+six==1.16.0

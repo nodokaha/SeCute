@@ -32,6 +32,23 @@ enum Command {
         #[arg(long, default_value_t = 900)]
         timeout: u64,
     },
+    /// Apply dependency fixes from a previous report to a copy of
+    /// the target (Phase 1: version bumps in requirements.txt).
+    /// The original target is never modified; the outputs are the
+    /// patched copy, a unified patch, and fix-report.json whose
+    /// per-finding statuses only claim "fixed" after a re-scan
+    /// verifies the finding is gone.
+    Fix {
+        /// Target directory (a copy is patched, never the original)
+        #[arg(long)]
+        target: String,
+        /// report.json from a previous seccheck run
+        #[arg(long)]
+        report: PathBuf,
+        /// Output base directory (a timestamped subdirectory is created)
+        #[arg(long, default_value = "fix-results")]
+        out: String,
+    },
 }
 
 fn abspath(p: &str) -> PathBuf {
@@ -61,17 +78,79 @@ fn harness_dir(exe_dir: &Path) -> PathBuf {
     candidates[2].clone()
 }
 
+fn run_fix_cli(target_raw: &str, report_path: &Path, out: &str) -> ! {
+    let target = abspath(target_raw);
+    if !target.is_dir() {
+        eprintln!("target is not a directory: {}", target.display());
+        std::process::exit(1);
+    }
+    let stamp = h::now_stamp();
+    let out_dir = abspath(out).join(&stamp);
+    let _ = std::fs::create_dir_all(&out_dir);
+    let outcome = h::run_fix(&target, report_path, &out_dir);
+    if outcome.report.is_null() {
+        std::process::exit(outcome.exit_code);
+    }
+    let report = &outcome.report;
+    println!(
+        "fix report: {}",
+        out_dir.join("fix-report.json").display()
+    );
+    if report["patch"].as_str() == Some("written") {
+        println!("patch: {}", out_dir.join("patch.diff").display());
+    }
+    if let Some(actions) = report["actions"].as_array() {
+        for a in actions {
+            let mut line = format!(
+                "  {} {} {} -> {}",
+                a["package"].as_str().unwrap_or(""),
+                a["from_version"].as_str().unwrap_or(""),
+                a["id"].as_str().unwrap_or(""),
+                a["to_version"].as_str().unwrap_or("-"),
+            );
+            line += &format!(" [{}]", a["status"].as_str().unwrap_or(""));
+            if let Some(d) = a["detail"].as_str() {
+                if !d.is_empty() {
+                    line += &format!(" ({d})");
+                }
+            }
+            println!("{line}");
+        }
+    }
+    let s = &report["summary"];
+    println!(
+        "fixed: {}, still present: {}, unverified: {}, no fix: {}, unsupported: {}, edit failed: {}",
+        s["fixed"].as_u64().unwrap_or(0),
+        s["still_present"].as_u64().unwrap_or(0),
+        s["applied_unverified"].as_u64().unwrap_or(0),
+        s["no_fix_available"].as_u64().unwrap_or(0),
+        s["unsupported"].as_u64().unwrap_or(0),
+        s["edit_failed"].as_u64().unwrap_or(0),
+    );
+    std::process::exit(outcome.exit_code);
+}
+
 fn main() {
-    let Cli {
-        command:
-            Command::Run {
-                target: target_raw,
-                profile,
-                out,
-                network,
-                timeout,
-            },
-    } = Cli::parse();
+    let cli = Cli::parse();
+    if let Command::Fix {
+        target,
+        report,
+        out,
+    } = &cli.command
+    {
+        run_fix_cli(target, report, out);
+    }
+    let (target_raw, profile, out, network, timeout) = match cli.command {
+        Command::Run {
+            target,
+            profile,
+            out,
+            network,
+            timeout,
+        } => (target, profile, out, network, timeout),
+        Command::Fix { .. } => unreachable!("fix is handled above"),
+    };
+
     if h::profile_tools(&profile).is_empty() {
         eprintln!("seccheck: error: unknown profile: {profile}");
         std::process::exit(2);

@@ -2567,3 +2567,657 @@ pub fn normalize(
     let _ = std::fs::write(out_dir.join("report.json"), text);
     report
 }
+
+// ---------------------------------------------------------------------------
+// Fix mode — Phase 1: dependency version bumps.
+//
+// `seccheck fix` reads a report.json from an earlier run, plans
+// version bumps for dependency findings that carry fix versions,
+// applies them to a COPY of the target (the original is never
+// modified), emits a unified patch, and — when the scanner image
+// is available — verifies each fix by the finding's absence from
+// a re-scan of the patched copy. A fix is only called "fixed"
+// after that verification; everything else keeps an honest status
+// (still_present / applied_unverified / no_fix_available /
+// unsupported / edit_failed).
+// ---------------------------------------------------------------------------
+
+pub const FIX_REPORT_SCHEMA_VERSION: u64 = 1;
+
+/// String field of a finding, as an owned String (the fix engine
+/// works on values, not on report fragments).
+fn fix_str(f: &Value, key: &str) -> String {
+    f.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+
+/// Simplified dotted-version comparison: segment by segment,
+/// numeric prefixes numerically, the rest lexically. Covers the
+/// shapes pins use in practice; it is not full PEP 440 (a
+/// pre-release suffix compares as greater, not smaller).
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let seg = |s: &str| -> (u64, String) {
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let rest: String = s.chars().skip(digits.len()).collect();
+        (digits.parse().unwrap_or(0), rest)
+    };
+    let av: Vec<&str> = a.split('.').collect();
+    let bv: Vec<&str> = b.split('.').collect();
+    for i in 0..av.len().max(bv.len()) {
+        let (an, ar) = seg(av.get(i).copied().unwrap_or("0"));
+        let (bn, br) = seg(bv.get(i).copied().unwrap_or("0"));
+        match an.cmp(&bn) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+        match ar.cmp(&br) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    Ordering::Equal
+}
+
+/// PEP 503 normalized package name.
+fn pep503(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in name.chars() {
+        if c == '-' || c == '_' || c == '.' {
+            if !last_dash {
+                out.push('-');
+            }
+            last_dash = true;
+        } else {
+            out.extend(c.to_lowercase());
+            last_dash = false;
+        }
+    }
+    out
+}
+
+/// Map the ecosystem strings the tools use onto one vocabulary.
+fn fix_ecosystem(raw: &str) -> String {
+    match raw {
+        "PyPI" | "python" => "python".into(),
+        "npm" => "npm".into(),
+        "crates.io" | "rust" => "rust".into(),
+        "Go" | "golang" => "golang".into(),
+        "RubyGems" | "gem" => "gem".into(),
+        "Maven" | "java" => "java".into(),
+        other => other.to_lowercase(),
+    }
+}
+
+fn fix_key(ecosystem: &str, package: &str, vuln_id: &str) -> (String, String, String) {
+    let pkg = if ecosystem == "python" {
+        pep503(package)
+    } else {
+        package.to_lowercase()
+    };
+    (ecosystem.to_string(), pkg, vuln_id.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixAction {
+    pub tool: String,
+    pub vuln_id: String,
+    pub package: String,
+    pub ecosystem: String,
+    pub from_version: String,
+    pub to_version: Option<String>,
+    pub status: String,
+    pub detail: String,
+}
+
+impl FixAction {
+    pub fn to_value(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("tool".into(), Value::String(self.tool.clone()));
+        m.insert("id".into(), Value::String(self.vuln_id.clone()));
+        m.insert("package".into(), Value::String(self.package.clone()));
+        m.insert(
+            "ecosystem".into(),
+            Value::String(self.ecosystem.clone()),
+        );
+        m.insert(
+            "from_version".into(),
+            Value::String(self.from_version.clone()),
+        );
+        m.insert(
+            "to_version".into(),
+            match &self.to_version {
+                Some(v) => Value::String(v.clone()),
+                None => Value::Null,
+            },
+        );
+        m.insert("status".into(), Value::String(self.status.clone()));
+        m.insert("detail".into(), Value::String(self.detail.clone()));
+        Value::Object(m)
+    }
+}
+
+/// Plan fixes from a normalized report: every finding that carries
+/// fix_versions becomes an action. The required version for one
+/// finding is the lowest listed fix above the installed version.
+/// Phase 1 can edit PyPI requirements.txt only; other ecosystems
+/// are planned but marked unsupported.
+pub fn plan_fixes(report: &Value) -> Vec<FixAction> {
+    let mut actions = Vec::new();
+    if let Some(tools) = report.get("tools").and_then(Value::as_object) {
+        for (tool, data) in tools {
+            let findings = match data.get("findings").and_then(Value::as_array) {
+                Some(f) => f,
+                None => continue,
+            };
+            for f in findings {
+                let fixes = match f.get("fix_versions").and_then(Value::as_array) {
+                    Some(v) => v,
+                    None => continue, // not a fixable dependency finding
+                };
+                let from = fix_str(f, "version");
+                let eco = fix_ecosystem(&fix_str(f, "ecosystem"));
+                let mut action = FixAction {
+                    tool: tool.clone(),
+                    vuln_id: fix_str(f, "id"),
+                    package: fix_str(f, "package"),
+                    ecosystem: eco.clone(),
+                    from_version: from.clone(),
+                    to_version: None,
+                    status: String::new(),
+                    detail: String::new(),
+                };
+                let mut candidates: Vec<String> = fixes
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .filter(|v| {
+                        compare_versions(v, &from) == std::cmp::Ordering::Greater
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    action.status = "no_fix_available".into();
+                    action.detail =
+                        "the report lists no fixed version above the installed one"
+                            .into();
+                } else {
+                    candidates.sort_by(|x, y| compare_versions(x, y));
+                    action.to_version = Some(candidates[0].clone());
+                    if eco == "python" {
+                        action.status = "planned".into();
+                    } else {
+                        action.status = "unsupported".into();
+                        action.detail = "no editor for this ecosystem yet \
+                                         (Phase 1 covers PyPI requirements.txt)"
+                            .into();
+                    }
+                }
+                actions.push(action);
+            }
+        }
+    }
+    actions
+}
+
+/// The version a package must reach: the highest requirement among
+/// its planned actions.
+pub fn fix_target_version(
+    actions: &[FixAction],
+    package: &str,
+    ecosystem: &str,
+) -> Option<String> {
+    let mut best: Option<String> = None;
+    for a in actions {
+        if a.status == "planned" && a.package == package && a.ecosystem == ecosystem {
+            if let Some(to) = &a.to_version {
+                let greater = best
+                    .as_ref()
+                    .map(|b| compare_versions(to, b) == std::cmp::Ordering::Greater)
+                    .unwrap_or(true);
+                if greater {
+                    best = Some(to.clone());
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Recursively copy a source tree (regular files and directories;
+/// .git and symlinks are skipped deliberately — a patch workspace
+/// holds regular source files).
+pub fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_tree(&entry.path(), &dst.join(&name))?;
+        } else if ft.is_file() {
+            std::fs::copy(entry.path(), dst.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Bump one exact pin in <root>/requirements.txt. Ok(detail) on
+/// success; Err(detail) when the package is not pinned there in an
+/// editable shape. Only the version token is rewritten: extras,
+/// environment markers and comments survive.
+pub fn edit_requirements_txt(
+    root: &Path,
+    package: &str,
+    to_version: &str,
+) -> Result<String, String> {
+    let path = root.join("requirements.txt");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("requirements.txt unreadable: {e}"))?;
+    let want = pep503(package);
+    let mut found_not_exact = false;
+    let mut changed: Option<String> = None;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut replaced = line.to_string();
+        let trimmed = line.trim();
+        if changed.is_none()
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('-')
+        {
+            if let Some(eq) = line.find("==") {
+                let name_part = line[..eq].trim();
+                let base_name = name_part.split('[').next().unwrap_or("").trim();
+                if pep503(base_name) == want {
+                    let step = if line[eq..].starts_with("===") { 3 } else { 2 };
+                    let mut vs = eq + step;
+                    while line[vs..].starts_with(' ') {
+                        vs += 1;
+                    }
+                    let vend = line[vs..]
+                        .find(|c: char| c.is_whitespace() || c == ';' || c == '#')
+                        .map(|i| vs + i)
+                        .unwrap_or(line.len());
+                    let old = &line[vs..vend];
+                    if old == to_version {
+                        changed =
+                            Some(format!("{package} already at {to_version}"));
+                    } else {
+                        replaced =
+                            format!("{}{}{}", &line[..vs], to_version, &line[vend..]);
+                        changed =
+                            Some(format!("{package} {old} -> {to_version}"));
+                    }
+                }
+            } else {
+                // name match without an exact pin?
+                let head = trimmed
+                    .split(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '=' || c == '~' || c == '!' || c == ';' || c == '[')
+                    .next()
+                    .unwrap_or("");
+                if pep503(head) == want {
+                    found_not_exact = true;
+                }
+            }
+        }
+        out_lines.push(replaced);
+    }
+    match changed {
+        Some(detail) => {
+            let mut out = out_lines.join("\n");
+            if text.ends_with('\n') {
+                out.push('\n');
+            }
+            std::fs::write(&path, out)
+                .map_err(|e| format!("requirements.txt write failed: {e}"))?;
+            Ok(detail)
+        }
+        None => Err(if found_not_exact {
+            format!("{package} is in requirements.txt but not as an exact (==) pin")
+        } else {
+            format!("{package} not found in requirements.txt")
+        }),
+    }
+}
+
+/// Unified patch between <work>/original and <work>/patched, with
+/// the directory prefixes rewritten to a/ and b/ so the patch
+/// applies at a target root.
+pub fn make_patch(work: &Path) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(["diff", "--no-index", "--", "original", "patched"])
+        .current_dir(work)
+        .output()
+        .map_err(|e| format!("git diff failed to start: {e}"))?;
+    match output.status.code() {
+        Some(0) | Some(1) => {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            Ok(text
+                .replace("a/original/", "a/")
+                .replace("b/patched/", "b/"))
+        }
+        other => Err(format!("git diff exited with {other:?}")),
+    }
+}
+
+fn sha256_file(path: &Path) -> String {
+    let mut h = Sha256::new();
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut buf = [0u8; 8192];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => h.update(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// True when the scanner image already exists locally. Fix mode
+/// deliberately does not build it: a fix run consumes a report a
+/// scan produced, and that scan already ensured the image.
+fn scanner_image_present() -> bool {
+    Command::new("docker")
+        .args(["image", "inspect", IMAGE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub struct FixOutcome {
+    pub report: Value,
+    pub exit_code: i32,
+}
+
+/// Run the whole fix flow. Writes <out_dir>/original,
+/// <out_dir>/patched, patch.diff (when anything was edited),
+/// rescan/ (when verification ran) and fix-report.json.
+pub fn run_fix(
+    target: &Path,
+    source_report_path: &Path,
+    out_dir: &Path,
+) -> FixOutcome {
+    let raw = match std::fs::read_to_string(source_report_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!(
+                "fix: cannot read report {}: {e}",
+                source_report_path.display()
+            );
+            return FixOutcome {
+                report: Value::Null,
+                exit_code: 2,
+            };
+        }
+    };
+    let report: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fix: report is not valid JSON: {e}");
+            return FixOutcome {
+                report: Value::Null,
+                exit_code: 2,
+            };
+        }
+    };
+    let mut actions = plan_fixes(&report);
+    let _ = std::fs::create_dir_all(out_dir);
+    let original = out_dir.join("original");
+    let patched = out_dir.join("patched");
+    let mut workspace_error: Option<String> = None;
+    if let Err(e) = copy_tree(target, &original).and_then(|_| copy_tree(target, &patched)) {
+        workspace_error = Some(format!("copying the target failed: {e}"));
+    }
+
+    // Apply edits, one per (package, ecosystem).
+    let mut edited = 0usize;
+    if workspace_error.is_none() {
+        let mut pkgs: Vec<(String, String)> = Vec::new();
+        for a in &actions {
+            if a.status == "planned" {
+                let key = (a.package.clone(), a.ecosystem.clone());
+                if !pkgs.contains(&key) {
+                    pkgs.push(key);
+                }
+            }
+        }
+        for (pkg, eco) in &pkgs {
+            let to = fix_target_version(&actions, pkg, eco).unwrap_or_default();
+            let result = if eco == "python" {
+                edit_requirements_txt(&patched, pkg, &to)
+            } else {
+                Err("no editor for this ecosystem".into())
+            };
+            match result {
+                Ok(detail) => {
+                    edited += 1;
+                    for a in actions.iter_mut().filter(|a| {
+                        a.status == "planned" && &a.package == pkg && &a.ecosystem == eco
+                    }) {
+                        a.status = "applied".into();
+                        a.detail = detail.clone();
+                        a.to_version = Some(to.clone());
+                    }
+                }
+                Err(detail) => {
+                    for a in actions.iter_mut().filter(|a| {
+                        a.status == "planned" && &a.package == pkg && &a.ecosystem == eco
+                    }) {
+                        a.status = "edit_failed".into();
+                        a.detail = detail.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    // Patch.
+    let mut patch_status = "not_generated".to_string();
+    if edited > 0 {
+        match make_patch(out_dir) {
+            Ok(text) => {
+                let _ = std::fs::write(out_dir.join("patch.diff"), &text);
+                patch_status = if text.trim().is_empty() {
+                    "empty".into()
+                } else {
+                    "written".into()
+                };
+            }
+            Err(e) => patch_status = format!("error: {e}"),
+        }
+    }
+
+    // Verification by re-scan of the patched copy.
+    let mut verification = Map::new();
+    let any_applied = actions.iter().any(|a| a.status == "applied");
+    if !any_applied {
+        verification.insert("status".into(), Value::String("skipped".into()));
+        verification.insert(
+            "detail".into(),
+            Value::String("no edits were applied".into()),
+        );
+    } else if !scanner_image_present() {
+        verification.insert("status".into(), Value::String("skipped".into()));
+        verification.insert(
+            "detail".into(),
+            Value::String(
+                "scanner image is not available (a normal seccheck run builds it); \
+                 fixes are applied but unverified"
+                    .into(),
+            ),
+        );
+        for a in actions.iter_mut().filter(|a| a.status == "applied") {
+            a.status = "applied_unverified".into();
+        }
+    } else {
+        let profile = report
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or("sbom")
+            .to_string();
+        let rescan_dir = out_dir.join("rescan");
+        let _ = std::fs::create_dir_all(&rescan_dir);
+        let patched_str = patched.to_string_lossy().into_owned();
+        let rescan_str = rescan_dir.to_string_lossy().into_owned();
+        let started = now_iso_seconds();
+        let (code, log, timed_out) =
+            run_container(&patched_str, &rescan_str, &profile, "none", 900);
+        let _ = std::fs::write(rescan_dir.join("container.log"), &log);
+        let prov = build_provenance(
+            &rescan_dir,
+            &patched_str,
+            &profile,
+            "none",
+            900,
+            &started,
+            &now_iso_seconds(),
+        );
+        let rescan = normalize(
+            &rescan_dir,
+            &patched_str,
+            &profile,
+            code,
+            &log,
+            timed_out,
+            Some(prov),
+        );
+        // Trust absence only from tools that actually ran: if a
+        // tool errored in the re-scan, its empty findings prove
+        // nothing.
+        let source_tools: Vec<String> = {
+            let mut v: Vec<String> = Vec::new();
+            for a in actions.iter().filter(|a| a.status == "applied") {
+                if !v.contains(&a.tool) {
+                    v.push(a.tool.clone());
+                }
+            }
+            v
+        };
+        let mut trusted = rescan.get("status").and_then(Value::as_str) != Some("failed");
+        for t in &source_tools {
+            let st = rescan
+                .get("tools")
+                .and_then(|x| x.get(t))
+                .and_then(|x| x.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("missing");
+            if st != "findings" && st != "passed" {
+                trusted = false;
+            }
+        }
+        if trusted {
+            let mut remaining: Vec<(String, String, String)> = Vec::new();
+            if let Some(tools) = rescan.get("tools").and_then(Value::as_object) {
+                for data in tools.values() {
+                    if let Some(fs) = data.get("findings").and_then(Value::as_array) {
+                        for f in fs {
+                            remaining.push(fix_key(
+                                &fix_ecosystem(&fix_str(f, "ecosystem")),
+                                &fix_str(f, "package"),
+                                &fix_str(f, "id"),
+                            ));
+                        }
+                    }
+                }
+            }
+            for a in actions.iter_mut().filter(|a| a.status == "applied") {
+                let key = fix_key(&a.ecosystem, &a.package, &a.vuln_id);
+                a.status = if remaining.contains(&key) {
+                    "still_present".into()
+                } else {
+                    "fixed".into()
+                };
+            }
+            verification.insert("status".into(), Value::String("verified".into()));
+            verification.insert(
+                "rescan_report".into(),
+                Value::String(
+                    rescan_dir
+                        .join("report.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+        } else {
+            verification.insert("status".into(), Value::String("error".into()));
+            verification.insert(
+                "detail".into(),
+                Value::String(
+                    "the re-scan did not run the source tools cleanly; \
+                     absence of findings would prove nothing"
+                        .into(),
+                ),
+            );
+            for a in actions.iter_mut().filter(|a| a.status == "applied") {
+                a.status = "applied_unverified".into();
+            }
+        }
+    }
+
+    let count = |s: &str| actions.iter().filter(|a| a.status == s).count() as u64;
+    let mut summary = Map::new();
+    for s in [
+        "fixed",
+        "still_present",
+        "applied_unverified",
+        "no_fix_available",
+        "unsupported",
+        "edit_failed",
+    ] {
+        summary.insert(s.into(), Value::from(count(s)));
+    }
+    summary.insert("total_actions".into(), Value::from(actions.len() as u64));
+    let mut src = Map::new();
+    src.insert(
+        "report".into(),
+        Value::String(source_report_path.to_string_lossy().into_owned()),
+    );
+    src.insert(
+        "sha256".into(),
+        Value::String(sha256_file(source_report_path)),
+    );
+    let mut doc = Map::new();
+    doc.insert(
+        "schema_version".into(),
+        Value::from(FIX_REPORT_SCHEMA_VERSION),
+    );
+    doc.insert("kind".into(), Value::String("secute-fix-report".into()));
+    doc.insert("created_at".into(), Value::String(now_iso_seconds()));
+    doc.insert(
+        "target".into(),
+        Value::String(target.to_string_lossy().into_owned()),
+    );
+    doc.insert("source".into(), Value::Object(src));
+    doc.insert("summary".into(), Value::Object(summary));
+    doc.insert(
+        "actions".into(),
+        Value::Array(actions.iter().map(|a| a.to_value()).collect()),
+    );
+    doc.insert("patch".into(), Value::String(patch_status));
+    if let Some(e) = &workspace_error {
+        doc.insert("workspace_error".into(), Value::String(e.clone()));
+    }
+    doc.insert("verification".into(), Value::Object(verification));
+    let doc = Value::Object(doc);
+    let _ = std::fs::write(
+        out_dir.join("fix-report.json"),
+        serde_json::to_string_pretty(&doc).unwrap_or_default(),
+    );
+    let bad = count("still_present") + count("edit_failed");
+    let exit_code = if workspace_error.is_some() || bad > 0 {
+        1
+    } else {
+        0
+    };
+    FixOutcome {
+        report: doc,
+        exit_code,
+    }
+}

@@ -25,6 +25,45 @@ Output lands in `results/<YYYYMMDD-HHMMSS>/`:
 - `*.log`, `*.exit` — tool logs and exit codes
 - `container.log` — the scan container's own output; the first place to look when a run fails before producing tool outputs (its tail is also printed when the run does not complete)
 
+## Fix mode (Phase 1: dependency version bumps)
+
+```bash
+./harness-rs/target/release/seccheck fix \
+    --target /path/to/repo --report results/<ts>/report.json --out fix-results/
+```
+
+`fix` consumes a report from an earlier run and tries to repair
+what it found — under the same honesty rules as scanning:
+
+- The **original target is never modified**. Work happens on a
+  copy (`original/` and `patched/` under the output directory);
+  the deliverables are the patched copy, a unified `patch.diff`
+  (paths rewritten to `a/` and `b/` so it applies at a target
+  root), and `fix-report.json`.
+- Planning is driven by the report itself: a finding becomes a
+  fix action only when it carries `fix_versions` (grype findings
+  do). The package must reach the highest required fix across
+  its findings.
+- Phase 1 has exactly one editor: exact (`==`) pins in a PyPI
+  `requirements.txt`. Other ecosystems are planned but marked
+  `unsupported`; findings without a fixed version are
+  `no_fix_available`; a package that is not an exact pin is
+  `edit_failed`, never silently rewritten.
+- A fix is reported **`fixed` only after verification**: the
+  patched copy is re-scanned with the source report's profile,
+  and the finding must be gone — and absence counts only from
+  tools that actually ran in the re-scan. When the scanner
+  image is unavailable, applied fixes stay `applied_unverified`;
+  a fix that survives the re-scan is `still_present`.
+- `fix-report.json` (schema_version 1) records the source
+  report's SHA256, per-action statuses and the verification
+  outcome. Exit code is 1 when anything is `still_present` or
+  `edit_failed`.
+
+CI runs the whole loop against `examples/fix-control` (a planted
+vulnerable pin next to a clean companion) and asserts the shape
+of an honest fix with `scripts/assert_fix_control.py`.
+
 ## Profiles
 
 | profile | tools | notes |
