@@ -28,6 +28,7 @@ pub fn profiles() -> Vec<(&'static str, Vec<&'static str>)> {
         ("sbom", vec!["syft", "grype"]),
         ("sast", vec!["opengrep"]),
         ("iac", vec!["trivy-config"]),
+        ("ci", vec!["zizmor"]),
         (
             "full",
             vec![
@@ -65,6 +66,7 @@ pub fn version_command(tool: &str) -> &'static str {
         "grype" => "grype version",
         "opengrep" => "opengrep --version",
         "trivy-config" => "trivy --version",
+        "zizmor" => "zizmor --version",
         _ => "",
     }
 }
@@ -111,6 +113,16 @@ pub fn tool_spec(tool: &str) -> ToolSpec {
             output: "trivy-config.json",
             exit_file: "trivy-config.exit",
             ok_exits: &[0],
+            missing_ok_exits: &[],
+            depends_on: None,
+        },
+        // zizmor exits 0 when clean and 14 when it reports
+        // findings (verified against 1.33.1); anything else is an
+        // error.
+        "zizmor" => ToolSpec {
+            output: "zizmor.json",
+            exit_file: "zizmor.exit",
+            ok_exits: &[0, 14],
             missing_ok_exits: &[],
             depends_on: None,
         },
@@ -443,6 +455,17 @@ pub fn build_scan_script(profile: &str) -> String {
             "cd /opt/opengrep-rules && opengrep scan {configs} --json --output /out/opengrep.json --disable-version-check /target > /out/opengrep.log 2>&1; echo $? > /out/opengrep.exit; cd /target"
         ));
     }
+    if tools.contains(&"zizmor") {
+        // Count the workflow files first: with none present the
+        // check is not_applicable, and zizmor itself would only
+        // error on the empty directory. --no-online-audits keeps
+        // the run fully offline (the audits that need a GitHub
+        // token stay off) under --network none.
+        lines.push(
+            "n=$(find /target/.github/workflows -maxdepth 1 -type f \\( -name '*.yml' -o -name '*.yaml' \\) 2>/dev/null | wc -l); echo $n > /out/zizmor-workflows.txt; if [ \"$n\" -gt 0 ]; then zizmor --format json --no-online-audits /target/.github/workflows > /out/zizmor.json 2> /out/zizmor.log; echo $? > /out/zizmor.exit; else echo '[]' > /out/zizmor.json; echo 0 > /out/zizmor.exit; fi"
+                .into(),
+        );
+    }
     if tools.contains(&"trivy-config") {
         lines.push(
             "cp /opt/trivy-cache/policy/metadata.json /out/trivy-checks.json 2>/dev/null || true"
@@ -745,6 +768,54 @@ pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
                 }
             }
         }
+        "zizmor" => {
+            // zizmor's JSON is a top-level array of findings.
+            if let Some(items) = raw.as_array() {
+                for f in items {
+                    let det = f.get("determinations").cloned().unwrap_or(Value::Null);
+                    let loc = f
+                        .get("locations")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let mut path = loc
+                        .get("symbolic")
+                        .and_then(|s| s.get("key"))
+                        .and_then(|k| k.get("Local"))
+                        .and_then(|l| l.get("verbatim_path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(stripped) = path.strip_prefix("/target/") {
+                        path = stripped.to_string();
+                    }
+                    // zizmor rows are 0-based; report lines 1-based.
+                    let line = loc
+                        .get("concrete")
+                        .and_then(|c| c.get("location"))
+                        .and_then(|l| l.get("start_point"))
+                        .and_then(|p| p.get("row"))
+                        .and_then(Value::as_u64)
+                        .map(|r| Value::from(r + 1))
+                        .unwrap_or(Value::Null);
+                    let lower = |v: &Value| {
+                        Value::String(
+                            v.as_str().unwrap_or("").to_lowercase(),
+                        )
+                    };
+                    findings.push(finding(vec![
+                        ("rule", str_field(f, "ident")),
+                        ("severity", lower(&det.get("severity").cloned().unwrap_or(Value::Null))),
+                        ("confidence", lower(&det.get("confidence").cloned().unwrap_or(Value::Null))),
+                        ("message", str_field(f, "desc")),
+                        ("url", str_field(f, "url")),
+                        ("file", Value::String(path)),
+                        ("line", line),
+                    ]));
+                }
+            }
+        }
         _ => {}
     }
     findings
@@ -821,6 +892,15 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
                 .unwrap_or(0);
             entry.insert("artifacts".into(), Value::from(n));
         }
+        if tool == "zizmor" {
+            // The scan script records how many workflow files it
+            // found; zizmor's own output has no scanned-count.
+            let n = std::fs::read_to_string(out_dir.join("zizmor-workflows.txt"))
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            entry.insert("artifacts".into(), Value::from(n));
+        }
         if tool == "opengrep" {
             let n = raw
                 .get("paths")
@@ -855,6 +935,8 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
         let artifacts = entry.get("artifacts").and_then(Value::as_u64);
         let na_reason = if tool == "trivy-config" && artifacts == Some(0) {
             Some("no IaC/config files (Terraform, Dockerfile, Kubernetes, ...) found in the target")
+        } else if tool == "zizmor" && artifacts == Some(0) {
+            Some("no GitHub Actions workflow files (.github/workflows/*.yml) found in the target")
         } else if tool == "opengrep" && artifacts == Some(0) {
             Some("no files matched the languages covered by the bundled rule set")
         } else if tool == "syft" && artifacts == Some(0) {

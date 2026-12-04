@@ -32,6 +32,12 @@ ARG OPENGREP_VERSION=2.1.0
 ARG OPENGREP_SHA256=d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974
 ARG OPENGREP_RULES_COMMIT=f1d2b562b414783763fd02a6ed2736eaed622efa
 ARG OPENGREP_RULES_SHA256=9a5f1cd5c625418cc1c776120123e2d4371df9bb66e099426b17c3488e13619d
+ARG ZIZMOR_VERSION=1.33.1
+# zizmor publishes no checksums file for its release tarballs; this
+# SHA256 was computed from the release artifact itself and is
+# re-verified at build time like the others (same treatment as
+# Opengrep above).
+ARG ZIZMOR_SHA256=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates git \
@@ -68,6 +74,12 @@ RUN curl -sSL -o /tmp/opengrep \
  && echo "${OPENGREP_SHA256}  /tmp/opengrep" | sha256sum -c - \
  && install -m 0755 /tmp/opengrep /usr/local/bin/opengrep \
  && rm /tmp/opengrep
+
+RUN curl -sSL -o /tmp/zizmor.tar.gz \
+      "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz" \
+ && echo "${ZIZMOR_SHA256}  /tmp/zizmor.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/zizmor.tar.gz -C /usr/local/bin zizmor \
+ && rm /tmp/zizmor.tar.gz
 
 # Bake the Opengrep rule set into the image, pinned to a commit, so
 # that SAST scans run fully offline and the exact rules that judged a

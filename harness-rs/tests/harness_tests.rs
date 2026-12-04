@@ -623,6 +623,90 @@ fn gitleaks_scans_the_working_tree_not_git_history() {
     assert!(!script.contains("gitleaks detect"));
 }
 
+// --- ci (zizmor) -----------------------------------------------------------
+
+fn zizmor_finding(rule: &str, severity: &str, row: u64) -> Value {
+    json!({
+        "ident": rule,
+        "desc": "d",
+        "url": "https://docs.zizmor.sh/audits/",
+        "determinations": {"confidence": "High", "severity": severity,
+                           "persona": "Regular"},
+        "locations": [{
+            "symbolic": {
+                "key": {"Local": {"verbatim_path": "/target/.github/workflows/ci.yml"}},
+                "annotation": "a", "kind": "Primary",
+            },
+            "concrete": {
+                "location": {"start_point": {"row": row, "column": 8}},
+                "feature": "uses: actions/checkout@v4",
+            },
+        }],
+        "ignored": false,
+    })
+}
+
+#[test]
+fn ci_run_normalizes_zizmor_findings() {
+    let r = scenario(
+        "ci",
+        &[
+            ("zizmor.exit", "14".into()),
+            ("zizmor-workflows.txt", "2\n".into()),
+            (
+                "zizmor.json",
+                json!([
+                    zizmor_finding("unpinned-uses", "High", 6),
+                    zizmor_finding("artipacked", "Medium", 6),
+                ])
+                .to_string(),
+            ),
+        ],
+        "ci",
+    );
+    assert_eq!(r["status"], "complete");
+    let tool = &r["tools"]["zizmor"];
+    assert_eq!(tool["status"], "findings");
+    assert_eq!(tool["artifacts"], 2);
+    let first = &tool["findings"][0];
+    assert_eq!(first["rule"], "unpinned-uses");
+    assert_eq!(first["severity"], "high");
+    assert_eq!(first["confidence"], "high");
+    assert_eq!(first["file"], ".github/workflows/ci.yml");
+    assert_eq!(first["line"], 7); // zizmor rows are 0-based
+    assert_eq!(r["summary"]["total_findings"], 2);
+}
+
+#[test]
+fn ci_target_without_workflows_is_not_applicable() {
+    let r = scenario(
+        "cina",
+        &[
+            ("zizmor.exit", "0".into()),
+            ("zizmor-workflows.txt", "0\n".into()),
+            ("zizmor.json", "[]".into()),
+        ],
+        "ci",
+    );
+    let tool = &r["tools"]["zizmor"];
+    assert_eq!(tool["status"], "not_applicable");
+    assert!(tool["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no GitHub Actions workflow files"));
+    assert_eq!(r["status"], "complete");
+}
+
+#[test]
+fn ci_profile_is_zizmor_only_and_stays_out_of_full() {
+    assert_eq!(h::profile_tools("ci"), vec!["zizmor"]);
+    assert!(!h::profile_tools("full").contains(&"zizmor"));
+    let script = h::build_scan_script("ci");
+    assert!(script.contains("zizmor --format json --no-online-audits"));
+    assert!(script.contains("zizmor-workflows.txt"));
+    assert!(script.contains("zizmor --version"));
+}
+
 // --- coverage ------------------------------------------------------------
 
 fn write_tree(root: &Path, files: &[(&str, &str)]) {
