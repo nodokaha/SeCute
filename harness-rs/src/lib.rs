@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const IMAGE: &str = "secute-scanner";
-pub const HARNESS_VERSION: &str = "0.7.2";
+pub const HARNESS_VERSION: &str = "0.8.0";
 pub const REPORT_SCHEMA_VERSION: u64 = 2;
 
 pub fn profiles() -> Vec<(&'static str, Vec<&'static str>)> {
@@ -459,8 +459,15 @@ pub fn build_scan_script(profile: &str) -> String {
         );
     }
     if tools.contains(&"syft") {
+        // --catalogers all: also run the catalogers syft does
+        // not enable by default, so packages embedded in
+        // artifacts that ship inside the target (jars, Go
+        // binaries, cargo-auditable Rust binaries, archives)
+        // reach the SBOM — and from there grype and the report's
+        // coverage.basis — even when the repo has no lockfile
+        // for that ecosystem.
         lines.push(
-            "syft dir:/target -o cyclonedx-json=/out/sbom.cdx.json > /out/syft.log 2>&1; echo $? > /out/syft.exit"
+            "syft dir:/target --catalogers all -o cyclonedx-json=/out/sbom.cdx.json > /out/syft.log 2>&1; echo $? > /out/syft.exit"
                 .into(),
         );
     }

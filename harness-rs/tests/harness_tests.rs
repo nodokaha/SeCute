@@ -648,6 +648,12 @@ fn gitleaks_scans_the_working_tree_not_git_history() {
 }
 
 #[test]
+fn sbom_scan_script_enables_all_syft_catalogers() {
+    let script = h::build_scan_script("sbom");
+    assert!(script.contains("syft dir:/target --catalogers all"));
+}
+
+#[test]
 fn osv_scanner_v2_runs_offline_without_transitive_resolution() {
     let script = h::build_scan_script("repo");
     assert!(script.contains(
