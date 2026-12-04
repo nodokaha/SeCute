@@ -622,3 +622,193 @@ fn gitleaks_scans_the_working_tree_not_git_history() {
     assert!(script.contains("gitleaks dir /target"));
     assert!(!script.contains("gitleaks detect"));
 }
+
+// --- coverage ------------------------------------------------------------
+
+fn write_tree(root: &Path, files: &[(&str, &str)]) {
+    for (rel, content) in files {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+fn normalize_on_target(tag: &str, target: &Path, out_files: &[(&str, String)]) -> Value {
+    let out = temp_dir(tag);
+    for (name, content) in out_files {
+        std::fs::write(out.join(name), content).unwrap();
+    }
+    h::normalize(
+        &out,
+        target.to_str().unwrap(),
+        "repo",
+        Some(0),
+        "",
+        false,
+        None,
+    )
+}
+
+fn clean_osv_files() -> Vec<(&'static str, String)> {
+    vec![
+        ("gitleaks.exit", "0".into()),
+        ("osv.exit", "0".into()),
+        ("osv.json", json!({"results": []}).to_string()),
+    ]
+}
+
+#[test]
+fn coverage_marks_lockfile_ecosystem_scanned() {
+    let target = temp_dir("cov-target-lock");
+    write_tree(
+        &target,
+        &[
+            ("Cargo.lock", "# lock\n"),
+            ("Cargo.toml", "[dependencies]\nregex = \"1\"\n"),
+            ("extension/package-lock.json", "{}"),
+        ],
+    );
+    let files = clean_osv_files();
+    let r = normalize_on_target("cov-lock", &target, &files);
+    assert_eq!(r["coverage"]["crates.io"]["status"], "scanned");
+    assert_eq!(r["coverage"]["npm"]["status"], "scanned");
+    // A lockfile governs: the run may still call itself complete.
+    assert_eq!(r["status"], "complete");
+}
+
+#[test]
+fn coverage_gap_downgrades_complete_to_partial() {
+    // The local-pass shape: an npm lockfile exists, Rust and Gradle
+    // manifests exist, but neither has a lockfile. Before coverage
+    // existed this run reported complete; the Rust/Gradle silence
+    // must now surface.
+    let target = temp_dir("cov-target-gap");
+    write_tree(
+        &target,
+        &[
+            ("Cargo.toml", "[dependencies]\nserde = \"1\"\n"),
+            ("extension/package-lock.json", "{}"),
+            (
+                "android/build.gradle.kts",
+                "dependencies {\n    implementation(\"com.example:lib:1.+\")\n}\n",
+            ),
+        ],
+    );
+    let files = clean_osv_files();
+    let r = normalize_on_target("cov-gap", &target, &files);
+    assert_eq!(r["coverage"]["npm"]["status"], "scanned");
+    let rust = &r["coverage"]["crates.io"];
+    assert_eq!(rust["status"], "not_covered");
+    let unresolved = rust["unresolved"].as_array().unwrap();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0]["name"], "serde");
+    assert!(unresolved[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("caret"));
+    let maven = &r["coverage"]["Maven"];
+    assert_eq!(maven["status"], "not_covered");
+    assert_eq!(maven["unresolved"][0]["name"], "com.example:lib");
+    assert!(maven["unresolved"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("dynamic"));
+    // Every check passed, yet the run is only partial.
+    assert_eq!(status(&r, "osv-scanner"), "passed");
+    assert_eq!(r["status"], "partial");
+}
+
+#[test]
+fn coverage_exact_pins_make_partial_not_not_covered() {
+    let target = temp_dir("cov-target-pins");
+    write_tree(
+        &target,
+        &[("Cargo.toml", "[dependencies]\nregex = \"=1.5.4\"\nserde = \"1\"\n")],
+    );
+    let files = clean_osv_files();
+    let r = normalize_on_target("cov-pins", &target, &files);
+    let rust = &r["coverage"]["crates.io"];
+    assert_eq!(rust["status"], "partial");
+    assert_eq!(rust["unresolved"].as_array().unwrap().len(), 1);
+    assert_eq!(rust["unresolved"][0]["name"], "serde");
+    assert_eq!(r["status"], "partial");
+}
+
+#[test]
+fn inventory_parses_cargo_and_gradle_manifests() {
+    let target = temp_dir("cov-inventory");
+    write_tree(
+        &target,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\n[workspace.dependencies]\nanyhow = \"1\"\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[dependencies]\nregex = \"=1.5.4\"\nanyhow = { workspace = true }\n\
+                 helper = { path = \"../helper\" }\nserde = { version = \"1\", features = [\"derive\"] }\n",
+            ),
+            (
+                "gradle/libs.versions.toml",
+                "[versions]\nguava = \"31.1-jre\"\n\
+                 [libraries]\nguava = { group = \"com.google.guava\", name = \"guava\", version.ref = \"guava\" }\n",
+            ),
+            (
+                "app/build.gradle.kts",
+                "dependencies {\n\
+                 implementation(\"org.apache.logging.log4j:log4j-core:2.14.1\")\n\
+                 implementation(platform(\"org.springframework.boot:spring-boot-dependencies:3.3.0\"))\n\
+                 implementation(\"org.springframework.boot:spring-boot-starter-web\")\n\
+                 implementation(libs.guava)\n}\n",
+            ),
+        ],
+    );
+    let inv = h::inventory_target(&target);
+    let pins: Vec<(String, String, String)> = h::exact_pins(&inv);
+    assert!(pins.contains(&(
+        "crates.io".into(),
+        "regex".into(),
+        "1.5.4".into()
+    )));
+    assert!(pins.contains(&(
+        "Maven".into(),
+        "org.apache.logging.log4j:log4j-core".into(),
+        "2.14.1".into()
+    )));
+    assert!(pins.contains(&(
+        "Maven".into(),
+        "com.google.guava:guava".into(),
+        "31.1-jre".into()
+    )));
+    let deps = inv["deps"].as_array().unwrap();
+    let unresolved: Vec<(&str, &str)> = deps
+        .iter()
+        .filter(|d| d["exact"].is_null())
+        .map(|d| (d["name"].as_str().unwrap(), d["reason"].as_str().unwrap()))
+        .collect();
+    // anyhow inherits the workspace's caret range; helper is a path
+    // dep; serde's "1" is a range; the BOM and the versionless
+    // starter are unresolvable from the build file alone.
+    assert!(unresolved.iter().any(|(n, r)| *n == "anyhow" && r.contains("caret")));
+    assert!(unresolved.iter().any(|(n, r)| *n == "helper" && r.contains("path")));
+    assert!(unresolved.iter().any(|(n, r)| *n == "serde" && r.contains("caret")));
+    assert!(unresolved
+        .iter()
+        .any(|(n, r)| n.contains("spring-boot-dependencies") && r.contains("BOM")));
+    assert!(unresolved
+        .iter()
+        .any(|(n, r)| n.contains("spring-boot-starter-web") && r.contains("no version")));
+    // The generated SBOM carries exactly the exact pins, as purls.
+    let sbom = h::manifest_sbom(&inv);
+    let purls: Vec<&str> = sbom["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["purl"].as_str().unwrap())
+        .collect();
+    assert_eq!(purls.len(), 3);
+    assert!(purls.contains(&"pkg:cargo/regex@1.5.4"));
+    assert!(purls.contains(&"pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"));
+    assert!(purls.contains(&"pkg:maven/com.google.guava/guava@31.1-jre"));
+}
