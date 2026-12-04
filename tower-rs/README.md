@@ -24,7 +24,7 @@ cargo build --release   # binary: target/release/secute-tower (~1 MB)
 cargo test              # ports of tests/test_tower.py (4 tests)
 ```
 
-Dependencies are deliberately few: `serde`, `serde_json`, `sha2`.
+Dependencies are deliberately few: `clap`, `serde`, `serde_json`, `sha2`.
 HTTP uses raw TCP; TLS uses the `openssl` CLI (verification with
 `-verify_return_error`/`-verify_hostname`, expiry read via
 `openssl x509`), following the precedent of
@@ -34,8 +34,9 @@ HTTP uses raw TCP; TLS uses the `openssl` CLI (verification with
 
 - The engagement gate's "today" is the UTC date; Python uses the
   local date (`date.today()`).
-- CLI usage errors print a short message instead of argparse's full
-  usage text (exit code 2 is the same).
+- The CLI is parsed with clap (since the Rust-only tree): usage
+  errors and `--help` print clap's text instead of argparse's
+  (exit code 2 is the same).
 - `posture.json` check keys are stored in alphabetical order;
   Python keeps check-execution order. JSON object order carries no
   meaning and the dashboard sorts keys either way.

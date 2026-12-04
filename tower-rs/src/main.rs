@@ -1,35 +1,102 @@
-//! CLI for the SeCute control tower (Rust port pilot).
-//! Mirrors tower.py's argparse layout: a global --base followed by
+//! CLI for the SeCute control tower, parsed with clap.
+//! Layout mirrors the original argparse CLI: a global --base and
 //! subcommands asset / engage / check-web / run / import-report /
-//! report, with the same messages and exit codes (0 ok, 1 error,
-//! 2 engagement-gate refusal).
+//! report, with the same exit codes (0 ok, 1 error, 2
+//! engagement-gate refusal or usage error).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::{Parser, Subcommand};
 use secute_tower as tower;
 
-struct Args {
-    rest: Vec<String>,
-    pos: usize,
+#[derive(Parser)]
+#[command(name = "secute-tower", version, about = "SeCute control tower: asset registry, engagement gate, findings ledger, posture dashboard")]
+struct Cli {
+    /// Tower state directory (assets.json, engagements.json, report.html)
+    #[arg(long, global = true)]
+    base: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
 }
 
-impl Args {
-    fn next_flag(&mut self, name: &str) -> Option<String> {
-        let mut i = self.pos;
-        while i < self.rest.len() {
-            if self.rest[i] == name && i + 1 < self.rest.len() {
-                let v = self.rest[i + 1].clone();
-                self.rest.drain(i..=i + 1);
-                return Some(v);
-            }
-            i += 1;
-        }
-        None
-    }
-    fn positional(&self, idx: usize) -> Option<String> {
-        self.rest.get(idx).cloned()
-    }
+#[derive(Subcommand)]
+enum Command {
+    /// Manage the asset registry
+    Asset {
+        #[command(subcommand)]
+        action: AssetAction,
+    },
+    /// Manage engagement authorizations
+    Engage {
+        #[command(subcommand)]
+        action: EngageAction,
+    },
+    /// Run the non-destructive web posture checks for a url asset
+    CheckWeb {
+        /// Asset id
+        asset: String,
+    },
+    /// Run the harness against a repo asset inside its engagement window
+    Run {
+        /// Asset id
+        asset: String,
+        /// Harness profile
+        #[arg(long, default_value = "sast")]
+        profile: String,
+    },
+    /// Import an existing harness report.json for an asset
+    ImportReport {
+        /// Asset id
+        asset: String,
+        /// Path to the report.json
+        report: PathBuf,
+    },
+    /// Write the dashboard (report.html)
+    Report,
+}
+
+#[derive(Subcommand)]
+enum AssetAction {
+    /// Register an asset (owner-declared only)
+    Add {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        /// Asset type: repo or url
+        #[arg(long = "type")]
+        kind: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        owner: String,
+    },
+    /// List registered assets
+    List,
+}
+
+#[derive(Subcommand)]
+enum EngageAction {
+    /// Record an engagement authorization (the gate for run/check-web)
+    Add {
+        #[arg(long)]
+        asset: String,
+        /// Comma-separated techniques, e.g. sast,posture
+        #[arg(long)]
+        techniques: String,
+        /// First day of the window (YYYY-MM-DD)
+        #[arg(long)]
+        from: String,
+        /// Last day of the window (YYYY-MM-DD)
+        #[arg(long)]
+        to: String,
+        /// Who approved the engagement
+        #[arg(long)]
+        by: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
 }
 
 fn usage_error(msg: &str) -> i32 {
@@ -38,95 +105,49 @@ fn usage_error(msg: &str) -> i32 {
 }
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let cli = Cli::parse();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
-
-    // global --base (argparse places it before the subcommand)
-    let mut base = exe_dir.clone();
-    let mut rest: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < argv.len() {
-        if argv[i] == "--base" && i + 1 < argv.len() {
-            base = PathBuf::from(&argv[i + 1]);
-            i += 2;
-        } else {
-            rest.push(argv[i].clone());
-            i += 1;
+    let base = cli.base.unwrap_or_else(|| exe_dir.clone());
+    let rc = match cli.command {
+        Command::Asset {
+            action:
+                AssetAction::Add {
+                    id,
+                    name,
+                    kind,
+                    target,
+                    owner,
+                },
+        } => {
+            if kind != "repo" && kind != "url" {
+                usage_error("--type must be repo or url")
+            } else {
+                tower::cmd_asset_add(&base, &id, &name, &kind, &target, &owner)
+            }
         }
-    }
-    if rest.is_empty() {
-        return ExitCode::from(usage_error("a subcommand is required") as u8);
-    }
-    let mut args = Args { rest: rest[1..].to_vec(), pos: 0 };
-    let rc = match rest[0].as_str() {
-        "asset" => match args.positional(0).as_deref() {
-            Some("add") => {
-                let mut a = Args { rest: args.rest[1..].to_vec(), pos: 0 };
-                let (id, name, kind, target, owner) = (
-                    a.next_flag("--id"),
-                    a.next_flag("--name"),
-                    a.next_flag("--type"),
-                    a.next_flag("--target"),
-                    a.next_flag("--owner"),
-                );
-                match (id, name, kind, target, owner) {
-                    (Some(id), Some(name), Some(kind), Some(target), Some(owner)) => {
-                        if kind != "repo" && kind != "url" {
-                            usage_error("--type must be repo or url")
-                        } else {
-                            tower::cmd_asset_add(&base, &id, &name, &kind, &target, &owner)
-                        }
-                    }
-                    _ => usage_error("asset add requires --id --name --type --target --owner"),
-                }
-            }
-            Some("list") => tower::cmd_asset_list(&base),
-            _ => usage_error("asset requires subcommand add or list"),
-        },
-        "engage" => match args.positional(0).as_deref() {
-            Some("add") => {
-                let mut a = Args { rest: args.rest[1..].to_vec(), pos: 0 };
-                let asset = a.next_flag("--asset");
-                let techniques = a.next_flag("--techniques");
-                let from = a.next_flag("--from");
-                let to = a.next_flag("--to");
-                let by = a.next_flag("--by");
-                let note = a.next_flag("--note").unwrap_or_default();
-                match (asset, techniques, from, to, by) {
-                    (Some(asset), Some(t), Some(f), Some(to), Some(by)) => tower::cmd_engage_add(
-                        &base, &asset, &t, &f, &to, &by, &note,
-                    ),
-                    _ => usage_error(
-                        "engage add requires --asset --techniques --from --to --by",
-                    ),
-                }
-            }
-            _ => usage_error("engage requires subcommand add"),
-        },
-        "check-web" => match args.positional(0) {
-            Some(asset) => tower::cmd_check_web(&base, &asset),
-            None => usage_error("check-web requires an asset id"),
-        },
-        "run" => match args.positional(0) {
-            Some(asset) => {
-                let profile = args
-                    .next_flag("--profile")
-                    .unwrap_or_else(|| "sast".to_string());
-                tower::cmd_run(&base, &asset, &profile, &exe_dir)
-            }
-            None => usage_error("run requires an asset id"),
-        },
-        "import-report" => match (args.positional(0), args.positional(1)) {
-            (Some(asset), Some(report)) => {
-                tower::cmd_import_report(&base, &asset, &PathBuf::from(report))
-            }
-            _ => usage_error("import-report requires an asset id and a report path"),
-        },
-        "report" => tower::cmd_report(&base),
-        other => usage_error(&format!("unknown subcommand: {other}")),
+        Command::Asset {
+            action: AssetAction::List,
+        } => tower::cmd_asset_list(&base),
+        Command::Engage {
+            action:
+                EngageAction::Add {
+                    asset,
+                    techniques,
+                    from,
+                    to,
+                    by,
+                    note,
+                },
+        } => tower::cmd_engage_add(&base, &asset, &techniques, &from, &to, &by, &note),
+        Command::CheckWeb { asset } => tower::cmd_check_web(&base, &asset),
+        Command::Run { asset, profile } => tower::cmd_run(&base, &asset, &profile, &exe_dir),
+        Command::ImportReport { asset, report } => {
+            tower::cmd_import_report(&base, &asset, &report)
+        }
+        Command::Report => tower::cmd_report(&base),
     };
     ExitCode::from(rc as u8)
 }

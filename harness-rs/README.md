@@ -37,7 +37,7 @@ cargo build --release   # binary: target/release/seccheck (~0.8 MB)
 cargo test
 ```
 
-Dependencies: `serde_json` and `sha2` only. External commands are
+Dependencies: `clap`, `serde_json` and `sha2`. External commands are
 the same ones the Python version uses: docker, git, and `date`
 (for the local UTC offset — see below).
 
@@ -48,7 +48,9 @@ the same ones the Python version uses: docker, git, and `date`
   database; equivalent except in theory around DST transitions.
 - When the docker CLI itself is missing, Python dies with a
   traceback while this port prints the OS error and exits 1.
-- CLI usage errors print a short message instead of argparse's
-  full usage text (exit code 2 is the same).
+- The CLI is parsed with clap (since the Rust-only tree): usage
+  errors and `--help` print clap's text, and invalid option values
+  are rejected instead of silently defaulted (exit code 2 is the
+  same as argparse's).
 - `run` locates `Dockerfile.scanner` by probing paths relative to
   the executable (the Python version uses its own file location).

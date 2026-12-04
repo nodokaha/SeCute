@@ -5,6 +5,7 @@ edition = "2021"
 description = "SeCute harness (Rust port): run security scanners in a disposable container and collect a normalized report"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 

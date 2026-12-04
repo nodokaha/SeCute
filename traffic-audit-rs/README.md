@@ -56,7 +56,7 @@ cargo build --release   # binary: target/release/traffic-audit (~3.4 MB)
 cargo test
 ```
 
-Dependencies: serde_json, regex, sha2. The demo's fake app is
+Dependencies: clap, serde_json, regex, sha2. The demo's fake app is
 the same Python script the original runs, launched with
 `python3` (the original uses sys.executable).
 

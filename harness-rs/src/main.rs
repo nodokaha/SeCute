@@ -1,13 +1,37 @@
-//! CLI for the SeCute harness (Rust port): mirrors seccheck.py's
-//! `run` subcommand, messages and report flow.
+//! CLI for the SeCute harness: the `run` subcommand, parsed with
+//! clap. Messages and the report flow match the original CLI.
 
+use clap::{Parser, Subcommand};
 use secute_harness as h;
 use std::path::{Path, PathBuf};
 
-fn flag_value(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].clone())
+#[derive(Parser)]
+#[command(name = "seccheck", version, about = "SeCute harness: run security scanners against a target in a disposable container and collect a normalized report")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Scan a target directory and write a normalized report.json
+    Run {
+        /// Target directory to scan
+        #[arg(long)]
+        target: String,
+        /// Scan profile
+        #[arg(long, default_value = "repo")]
+        profile: String,
+        /// Output base directory (a timestamped subdirectory is created)
+        #[arg(long, default_value = "results")]
+        out: String,
+        /// Container network for the scan
+        #[arg(long, value_parser = ["none", "bridge"], default_value = "none")]
+        network: String,
+        /// Container timeout in seconds
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
 }
 
 fn abspath(p: &str) -> PathBuf {
@@ -38,33 +62,20 @@ fn harness_dir(exe_dir: &Path) -> PathBuf {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().map(String::as_str) != Some("run") {
-        eprintln!("usage: seccheck run --target DIR [--profile repo] [--out results] [--network none|bridge] [--timeout 900]");
-        std::process::exit(2);
-    }
-    let args = &argv[1..];
-    let target_raw = match flag_value(args, "--target") {
-        Some(t) => t,
-        None => {
-            eprintln!("seccheck: error: --target is required");
-            std::process::exit(2);
-        }
-    };
-    let profile = flag_value(args, "--profile").unwrap_or_else(|| "repo".into());
+    let Cli {
+        command:
+            Command::Run {
+                target: target_raw,
+                profile,
+                out,
+                network,
+                timeout,
+            },
+    } = Cli::parse();
     if h::profile_tools(&profile).is_empty() {
         eprintln!("seccheck: error: unknown profile: {profile}");
         std::process::exit(2);
     }
-    let out = flag_value(args, "--out").unwrap_or_else(|| "results".into());
-    let network = flag_value(args, "--network").unwrap_or_else(|| "none".into());
-    if network != "none" && network != "bridge" {
-        eprintln!("seccheck: error: --network must be none or bridge");
-        std::process::exit(2);
-    }
-    let timeout: u64 = flag_value(args, "--timeout")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(900);
 
     let target = abspath(&target_raw);
     if !target.is_dir() {
