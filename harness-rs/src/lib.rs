@@ -429,8 +429,20 @@ pub fn build_scan_script(profile: &str) -> String {
         );
     }
     if tools.contains(&"osv-scanner") {
+        // osv-scanner v2: `scan source` is the explicit form.
+        // --offline uses the OSV DBs baked into the image (an
+        // ecosystem without a baked DB fails loudly, exit 127,
+        // rather than silently reporting nothing); --no-resolve
+        // keeps v1 semantics — v2's default transitive resolution
+        // needs the network and reports resolved duplicates
+        // alongside the lockfile's own packages. --recursive and
+        // --no-ignore restore v1's walk: v2 neither descends
+        // into subdirectories nor scans gitignored files by
+        // default, which silently missed lockfiles that v1
+        // found (a nested package-lock.json, a gitignored
+        // Cargo.lock).
         lines.push(
-            "osv-scanner --format json --output /out/osv.json /target > /out/osv.log 2>&1; echo $? > /out/osv.exit"
+            "osv-scanner scan source --recursive --no-ignore --no-resolve --offline --format json --output-file /out/osv.json /target > /out/osv.log 2>&1; echo $? > /out/osv.exit"
                 .into(),
         );
     }
@@ -438,9 +450,11 @@ pub fn build_scan_script(profile: &str) -> String {
         // The harness prepared /out/osv-manifest-input.cdx.json
         // (exact-pinned direct dependencies only) before the
         // container started; it exists only when there is at
-        // least one exact pin to check.
+        // least one exact pin to check. (--sbom is deprecated in
+        // osv-scanner v2 but functional in 2.7.1, and it is the
+        // only form that scans a file outside the target tree.)
         lines.push(
-            "if [ -f /out/osv-manifest-input.cdx.json ]; then osv-scanner --format json --output /out/osv-manifest.json --sbom /out/osv-manifest-input.cdx.json > /out/osv-manifest.log 2>&1; echo $? > /out/osv-manifest.exit; else echo '{\"results\": []}' > /out/osv-manifest.json; echo 0 > /out/osv-manifest.exit; fi"
+            "if [ -f /out/osv-manifest-input.cdx.json ]; then osv-scanner scan source --no-resolve --offline --format json --output-file /out/osv-manifest.json --sbom /out/osv-manifest-input.cdx.json > /out/osv-manifest.log 2>&1; echo $? > /out/osv-manifest.exit; else echo '{\"results\": []}' > /out/osv-manifest.json; echo 0 > /out/osv-manifest.exit; fi"
                 .into(),
         );
     }

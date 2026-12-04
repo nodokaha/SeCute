@@ -647,6 +647,17 @@ fn gitleaks_scans_the_working_tree_not_git_history() {
     assert!(!script.contains("gitleaks detect"));
 }
 
+#[test]
+fn osv_scanner_v2_runs_offline_without_transitive_resolution() {
+    let script = h::build_scan_script("repo");
+    assert!(script.contains(
+        "osv-scanner scan source --recursive --no-ignore --no-resolve --offline"
+    ));
+    assert!(script.contains("--sbom /out/osv-manifest-input.cdx.json"));
+    // The v1 bare invocation must not survive anywhere.
+    assert!(!script.contains("osv-scanner --format json"));
+}
+
 // --- ci (zizmor) -----------------------------------------------------------
 
 fn zizmor_finding(rule: &str, severity: &str, row: u64) -> Value {

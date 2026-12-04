@@ -37,14 +37,27 @@ def main(path):
 
     check(report.get("status") == "complete",
           f"overall status is complete (got {report.get('status')})")
-    for name in ("gitleaks", "osv-scanner", "syft", "grype",
-                 "opengrep", "trivy-config"):
+    for name in ("gitleaks", "osv-scanner", "sca-manifest", "syft",
+                 "grype", "opengrep", "trivy-config"):
         check(name in tools, f"report contains the {name} check")
         if name in tools:
             check(tools[name]["status"] not in
                   ("error", "timeout", "invalid"),
                   f"{name} ran to a verdict "
                   f"(got {tools[name]['status']})")
+
+    # The positive control declares no Cargo/Gradle manifests, so
+    # the manifest fallback must say not_applicable (not error),
+    # and coverage must show the requirements.txt ecosystem as
+    # actually scanned.
+    m = tools.get("sca-manifest", {"status": "?"})
+    check(m["status"] == "not_applicable",
+          f"sca-manifest is not_applicable on a manifest-free "
+          f"target (got {m['status']})")
+    coverage = report.get("coverage") or {}
+    check(coverage.get("PyPI", {}).get("status") == "scanned",
+          f"coverage marks PyPI scanned "
+          f"(got {coverage.get('PyPI', {}).get('status')})")
 
     g = tools.get("gitleaks", {"findings": [], "status": "?"})
     check(g["status"] == "findings", "gitleaks reports findings")

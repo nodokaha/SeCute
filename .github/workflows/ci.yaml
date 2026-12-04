@@ -43,12 +43,12 @@ jobs:
         run: docker build -f harness/Dockerfile.scanner
              -t secute-scanner harness
       - name: Scan the positive-control sample (full profile)
-        # --network bridge: osv-scanner consults OSV.dev (its
-        # database is not baked into the image); every other check
-        # runs from data baked into the image.
+        # No --network flag: every check, osv-scanner included,
+        # runs from vulnerability data baked into the image, so
+        # the scan works with the default --network none.
         run: ./harness-rs/target/release/seccheck run
              --target examples/positive-control
-             --profile full --out ci-results --network bridge
+             --profile full --out ci-results
       - name: Assert the planted problems were detected
         run: python3 scripts/assert_positive_control.py
              ci-results/*/report.json
