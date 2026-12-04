@@ -1,0 +1,16 @@
+# PLANTED POSITIVE CONTROL for the sca-manifest fallback check.
+# See README.md. Do not use these declarations in a real project.
+[package]
+name = "manifest-control"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+# Exact pin of a version with a known vulnerability: must be
+# detected (RUSTSEC-2022-0013).
+regex = "=1.5.4"
+# A caret range: cannot be checked without resolving; must be
+# reported as unresolved in coverage, never silently dropped.
+serde = "1"
+# A path dependency: not a registry release; must be unresolved.
+helper = { path = "../helper" }

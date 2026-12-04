@@ -29,11 +29,12 @@ Output lands in `results/<YYYYMMDD-HHMMSS>/`:
 
 | profile | tools | notes |
 |---|---|---|
-| `repo` | gitleaks, osv-scanner | secrets (incl. git history) + dependency vulnerabilities |
-| `sbom` | syft, grype | SBOM-based scan (the approach Coolify uses): Syft catalogs the target's packages into an SBOM, Grype matches it against its vulnerability DB. Findings carry `fix_versions` and a `fix_available` / `no_fix` status. The target needs lockfiles, pinned versions or installed package metadata — unpinned declarations (e.g. a bare `fastapi` line in requirements.txt) identify nothing. The Grype DB is baked into the scanner image, so scans run with `--network none`; rebuild the image to refresh the DB |
+| `repo` | gitleaks, osv-scanner, sca-manifest | Secrets in the working tree + dependency vulnerabilities. osv-scanner v2 runs fully offline against OSV DBs baked into the scanner image (ten ecosystems; rebuild the image to refresh), with transitive resolution off — it reports what the target's lockfiles actually pin. `sca-manifest` is the fallback for repos without lockfiles: it parses Cargo.toml, Gradle version catalogs and build scripts, checks only the exact-pinned direct dependencies (`=1.2.3` in Cargo; plain versions in Gradle), and records everything else (ranges, dynamic versions, BOM-managed and versionless declarations) as unresolved in the report's `coverage` instead of pretending it was checked. A target with no manifests at all reports `not_applicable` |
+| `ci` | zizmor | GitHub Actions workflow audit (unpinned actions, credential persistence, template injection, ...). Runs offline (`--no-online-audits`); a target without `.github/workflows/` reports `not_applicable`. Deliberately separate from `full` |
+| `sbom` | syft, grype | SBOM-based scan (the approach Coolify uses): Syft catalogs the target's packages into an SBOM, Grype matches it against its vulnerability DB. Syft runs with `--catalogers all`, so packages embedded in artifacts that ship inside the repo (jars, Go binaries, cargo-auditable Rust binaries, archives) are cataloged too and recorded in `coverage.basis`. Findings carry `fix_versions` and a `fix_available` / `no_fix` status. The target needs lockfiles, pinned versions, installed package metadata or identifiable artifacts — unpinned declarations (e.g. a bare `fastapi` line in requirements.txt) identify nothing. The Grype DB is baked into the scanner image, so scans run with `--network none`; rebuild the image to refresh the DB |
 | `sast` | opengrep | Static analysis of the target's own code (Semgrep-compatible rules). The rule set is baked into the scanner image, pinned to a commit of the opengrep-rules repository, and scans run fully offline; the rules commit is recorded in the report's provenance (`opengrep_rules`). Findings carry the rule ID, a severity mapped from the rule (ERROR→high, WARNING→medium, INFO→low), the file/line, and the rule's CWE when provided. SAST is noisy by nature: a finding means "this pattern deserves a look", not "this is exploitable". If Opengrep reports engine/rule errors and produces no findings, the check is marked `error`, never `passed`. Note the generic rules also match some secrets, so a sast run can overlap with gitleaks findings. The image also carries SeCute's own supplemental rules (`harness/rules/secute.yaml`, the `secute` config; SHA256 in provenance as `secute_rules`) covering PHP reflected-XSS and open-redirect shapes the upstream set under-detects — validated against DVWA in `docs/field-test-2026-12-02.md` |
 | `iac` | trivy (config) | Misconfiguration scan of IaC and config files (Terraform, Dockerfile, Kubernetes manifests, CloudFormation, ...). Trivy's checks bundle is pre-downloaded into the scanner image's cache, so scans run with `--network none`; the bundle digest is recorded in the report's provenance (`trivy_checks`). Findings carry the check ID (e.g. `AVD-AWS-0107`), severity, file/line and the suggested resolution. The report's `artifacts` count for this check is the number of config targets Trivy examined — 0 means the target held no config files at all, which is not the same as "scanned and clean" |
-| `full` | all of the above | Everything at once: the union of `repo`, `sbom`, `sast` and `iac`. Checks whose subject matter is absent from the target report `not_applicable` with a reason instead of a silent pass (see Statuses) |
+| `full` | all of the above except `ci` | Everything at once: the union of `repo`, `sbom`, `sast` and `iac`. Checks whose subject matter is absent from the target report `not_applicable` with a reason instead of a silent pass (see Statuses) |
 | `image` | trivy | planned |
 
 ## Traffic audit (the `traffic-audit-rs/` crate)
@@ -109,11 +110,13 @@ account, a seed file) — the values are in `canaries.json`.
 
 - One throwaway container per run (`--rm`), target mounted read-only
 - Host Docker socket is never passed into the container
-- Network disabled by default. `--network bridge` exists so osv-scanner
-  can reach OSV.dev; it grants full outbound (and LAN) access, so it is
-  not an allowlist. With `--network none`, a check that needs live data
-  reports `error` rather than silently returning nothing (offline DB
-  support is a known TODO)
+- Network disabled by default, and no check needs it: every
+  vulnerability database (Grype, OSV) and rule set is baked into the
+  scanner image. `--network bridge` remains available for debugging;
+  it grants full outbound (and LAN) access, so it is not an
+  allowlist. With `--network none`, a check that cannot do its work
+  (e.g. osv-scanner meeting an ecosystem whose DB is not baked in)
+  reports `error` rather than silently returning nothing
 - Limits: 2 GiB memory, 2 CPUs, 256 pids, hard timeout (default 900 s)
 - All Linux capabilities dropped (`--cap-drop ALL`),
   `--security-opt no-new-privileges`, the default seccomp profile
@@ -164,6 +167,22 @@ Each tool entry in `report.json` carries a `status`:
 The report as a whole is `complete` when every check ran, `partial`
 when some did, and `failed` when none did. If Grype cannot run
 because Syft produced no SBOM, its `detail` says so.
+
+## Coverage
+
+`report.json` also carries a `coverage` section: per dependency
+ecosystem, whether the run actually checked it — `scanned` (a
+lockfile was matched against the vulnerability DB), `partial`
+(only some declarations could be checked; `basis` says on what
+evidence and `unresolved` lists the rest, each with the reason it
+could not be resolved), or `not_covered` (manifests exist but
+nothing in them could be checked). An ecosystem with no presence
+in the target gets no entry. A run whose coverage contains any
+`partial` or `not_covered` ecosystem is never reported as
+`complete` — it is `partial`, so a lockfile-less repository can no
+longer look silently green. The design note is
+`docs/plan-coverage-expansion.md`; `examples/manifest-control/`
+is the fixture that pins the fallback's behavior.
 
 ## Provenance
 

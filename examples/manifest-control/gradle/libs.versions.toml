@@ -1,0 +1,7 @@
+# PLANTED POSITIVE CONTROL for the sca-manifest fallback check.
+# See ../README.md.
+[versions]
+guava = "31.1-jre"
+
+[libraries]
+guava = { group = "com.google.guava", name = "guava", version.ref = "guava" }

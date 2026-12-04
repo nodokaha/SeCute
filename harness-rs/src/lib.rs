@@ -19,20 +19,22 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const IMAGE: &str = "secute-scanner";
-pub const HARNESS_VERSION: &str = "0.7.2";
+pub const HARNESS_VERSION: &str = "0.8.0";
 pub const REPORT_SCHEMA_VERSION: u64 = 2;
 
 pub fn profiles() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
-        ("repo", vec!["gitleaks", "osv-scanner"]),
+        ("repo", vec!["gitleaks", "osv-scanner", "sca-manifest"]),
         ("sbom", vec!["syft", "grype"]),
         ("sast", vec!["opengrep"]),
         ("iac", vec!["trivy-config"]),
+        ("ci", vec!["zizmor"]),
         (
             "full",
             vec![
                 "gitleaks",
                 "osv-scanner",
+                "sca-manifest",
                 "syft",
                 "grype",
                 "opengrep",
@@ -61,10 +63,12 @@ pub fn version_command(tool: &str) -> &'static str {
     match tool {
         "gitleaks" => "gitleaks version",
         "osv-scanner" => "osv-scanner --version",
+        "sca-manifest" => "osv-scanner --version",
         "syft" => "syft version",
         "grype" => "grype version",
         "opengrep" => "opengrep --version",
         "trivy-config" => "trivy --version",
+        "zizmor" => "zizmor --version",
         _ => "",
     }
 }
@@ -93,6 +97,13 @@ pub fn tool_spec(tool: &str) -> ToolSpec {
             missing_ok_exits: &[],
             depends_on: None,
         },
+        "sca-manifest" => ToolSpec {
+            output: "osv-manifest.json",
+            exit_file: "osv-manifest.exit",
+            ok_exits: &[0, 1],
+            missing_ok_exits: &[],
+            depends_on: None,
+        },
         "syft" => ToolSpec {
             output: "sbom.cdx.json",
             exit_file: "syft.exit",
@@ -111,6 +122,16 @@ pub fn tool_spec(tool: &str) -> ToolSpec {
             output: "trivy-config.json",
             exit_file: "trivy-config.exit",
             ok_exits: &[0],
+            missing_ok_exits: &[],
+            depends_on: None,
+        },
+        // zizmor exits 0 when clean and 14 when it reports
+        // findings (verified against 1.33.1); anything else is an
+        // error.
+        "zizmor" => ToolSpec {
+            output: "zizmor.json",
+            exit_file: "zizmor.exit",
+            ok_exits: &[0, 14],
             missing_ok_exits: &[],
             depends_on: None,
         },
@@ -408,14 +429,45 @@ pub fn build_scan_script(profile: &str) -> String {
         );
     }
     if tools.contains(&"osv-scanner") {
+        // osv-scanner v2: `scan source` is the explicit form.
+        // --offline uses the OSV DBs baked into the image (an
+        // ecosystem without a baked DB fails loudly, exit 127,
+        // rather than silently reporting nothing); --no-resolve
+        // keeps v1 semantics — v2's default transitive resolution
+        // needs the network and reports resolved duplicates
+        // alongside the lockfile's own packages. --recursive and
+        // --no-ignore restore v1's walk: v2 neither descends
+        // into subdirectories nor scans gitignored files by
+        // default, which silently missed lockfiles that v1
+        // found (a nested package-lock.json, a gitignored
+        // Cargo.lock).
         lines.push(
-            "osv-scanner --format json --output /out/osv.json /target > /out/osv.log 2>&1; echo $? > /out/osv.exit"
+            "osv-scanner scan source --recursive --no-ignore --no-resolve --offline --format json --output-file /out/osv.json /target > /out/osv.log 2>&1; echo $? > /out/osv.exit"
+                .into(),
+        );
+    }
+    if tools.contains(&"sca-manifest") {
+        // The harness prepared /out/osv-manifest-input.cdx.json
+        // (exact-pinned direct dependencies only) before the
+        // container started; it exists only when there is at
+        // least one exact pin to check. (--sbom is deprecated in
+        // osv-scanner v2 but functional in 2.7.1, and it is the
+        // only form that scans a file outside the target tree.)
+        lines.push(
+            "if [ -f /out/osv-manifest-input.cdx.json ]; then osv-scanner scan source --no-resolve --offline --format json --output-file /out/osv-manifest.json --sbom /out/osv-manifest-input.cdx.json > /out/osv-manifest.log 2>&1; echo $? > /out/osv-manifest.exit; else echo '{\"results\": []}' > /out/osv-manifest.json; echo 0 > /out/osv-manifest.exit; fi"
                 .into(),
         );
     }
     if tools.contains(&"syft") {
+        // --catalogers all: also run the catalogers syft does
+        // not enable by default, so packages embedded in
+        // artifacts that ship inside the target (jars, Go
+        // binaries, cargo-auditable Rust binaries, archives)
+        // reach the SBOM — and from there grype and the report's
+        // coverage.basis — even when the repo has no lockfile
+        // for that ecosystem.
         lines.push(
-            "syft dir:/target -o cyclonedx-json=/out/sbom.cdx.json > /out/syft.log 2>&1; echo $? > /out/syft.exit"
+            "syft dir:/target --catalogers all -o cyclonedx-json=/out/sbom.cdx.json > /out/syft.log 2>&1; echo $? > /out/syft.exit"
                 .into(),
         );
     }
@@ -442,6 +494,17 @@ pub fn build_scan_script(profile: &str) -> String {
         lines.push(format!(
             "cd /opt/opengrep-rules && opengrep scan {configs} --json --output /out/opengrep.json --disable-version-check /target > /out/opengrep.log 2>&1; echo $? > /out/opengrep.exit; cd /target"
         ));
+    }
+    if tools.contains(&"zizmor") {
+        // Count the workflow files first: with none present the
+        // check is not_applicable, and zizmor itself would only
+        // error on the empty directory. --no-online-audits keeps
+        // the run fully offline (the audits that need a GitHub
+        // token stay off) under --network none.
+        lines.push(
+            "n=$(find /target/.github/workflows -maxdepth 1 -type f \\( -name '*.yml' -o -name '*.yaml' \\) 2>/dev/null | wc -l); echo $n > /out/zizmor-workflows.txt; if [ \"$n\" -gt 0 ]; then zizmor --format json --no-online-audits /target/.github/workflows > /out/zizmor.json 2> /out/zizmor.log; echo $? > /out/zizmor.exit; else echo '[]' > /out/zizmor.json; echo 0 > /out/zizmor.exit; fi"
+                .into(),
+        );
     }
     if tools.contains(&"trivy-config") {
         lines.push(
@@ -498,7 +561,7 @@ pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
                 }
             }
         }
-        "osv-scanner" => {
+        "osv-scanner" | "sca-manifest" => {
             for result in raw
                 .get("results")
                 .and_then(Value::as_array)
@@ -745,6 +808,54 @@ pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
                 }
             }
         }
+        "zizmor" => {
+            // zizmor's JSON is a top-level array of findings.
+            if let Some(items) = raw.as_array() {
+                for f in items {
+                    let det = f.get("determinations").cloned().unwrap_or(Value::Null);
+                    let loc = f
+                        .get("locations")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let mut path = loc
+                        .get("symbolic")
+                        .and_then(|s| s.get("key"))
+                        .and_then(|k| k.get("Local"))
+                        .and_then(|l| l.get("verbatim_path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(stripped) = path.strip_prefix("/target/") {
+                        path = stripped.to_string();
+                    }
+                    // zizmor rows are 0-based; report lines 1-based.
+                    let line = loc
+                        .get("concrete")
+                        .and_then(|c| c.get("location"))
+                        .and_then(|l| l.get("start_point"))
+                        .and_then(|p| p.get("row"))
+                        .and_then(Value::as_u64)
+                        .map(|r| Value::from(r + 1))
+                        .unwrap_or(Value::Null);
+                    let lower = |v: &Value| {
+                        Value::String(
+                            v.as_str().unwrap_or("").to_lowercase(),
+                        )
+                    };
+                    findings.push(finding(vec![
+                        ("rule", str_field(f, "ident")),
+                        ("severity", lower(&det.get("severity").cloned().unwrap_or(Value::Null))),
+                        ("confidence", lower(&det.get("confidence").cloned().unwrap_or(Value::Null))),
+                        ("message", str_field(f, "desc")),
+                        ("url", str_field(f, "url")),
+                        ("file", Value::String(path)),
+                        ("line", line),
+                    ]));
+                }
+            }
+        }
         _ => {}
     }
     findings
@@ -821,6 +932,22 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
                 .unwrap_or(0);
             entry.insert("artifacts".into(), Value::from(n));
         }
+        if tool == "zizmor" {
+            // The scan script records how many workflow files it
+            // found; zizmor's own output has no scanned-count.
+            let n = std::fs::read_to_string(out_dir.join("zizmor-workflows.txt"))
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            entry.insert("artifacts".into(), Value::from(n));
+        }
+        if tool == "sca-manifest" {
+            // artifacts = exact pins actually checked, per the
+            // prepared inventory.
+            if let Some((_, _, pins)) = manifest_inventory_stats(out_dir) {
+                entry.insert("artifacts".into(), Value::from(pins as u64));
+            }
+        }
         if tool == "opengrep" {
             let n = raw
                 .get("paths")
@@ -850,11 +977,33 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
             entry.insert("status".into(), Value::String("findings".into()));
             return entry;
         }
+        if tool == "sca-manifest" {
+            // Nothing found. Whether that means "checked and
+            // clean" or "there was nothing this fallback could
+            // check" is decided by the prepared inventory.
+            if let Some((manifests, _deps, pins)) = manifest_inventory_stats(out_dir) {
+                if pins == 0 {
+                    let reason = if manifests == 0 {
+                        "no Cargo or Gradle manifests found in the target"
+                    } else {
+                        "manifests found, but no exact-pinned dependencies to check (see coverage for the unresolved declarations)"
+                    };
+                    entry.insert(
+                        "status".into(),
+                        Value::String("not_applicable".into()),
+                    );
+                    entry.insert("detail".into(), Value::String(reason.into()));
+                    return entry;
+                }
+            }
+        }
         // No findings: distinguish "scanned and clean" from "there
         // was nothing for this check to scan" (not_applicable).
         let artifacts = entry.get("artifacts").and_then(Value::as_u64);
         let na_reason = if tool == "trivy-config" && artifacts == Some(0) {
             Some("no IaC/config files (Terraform, Dockerfile, Kubernetes, ...) found in the target")
+        } else if tool == "zizmor" && artifacts == Some(0) {
+            Some("no GitHub Actions workflow files (.github/workflows/*.yml) found in the target")
         } else if tool == "opengrep" && artifacts == Some(0) {
             Some("no files matched the languages covered by the bundled rule set")
         } else if tool == "syft" && artifacts == Some(0) {
@@ -1161,6 +1310,1127 @@ pub fn build_provenance(
     Value::Object(prov)
 }
 
+// ---------------------------------------------------------------- manifest inventory & coverage
+//
+// Coverage answers a question the per-tool statuses cannot: "what
+// did this run actually look at, per ecosystem?" A target whose only
+// lockfile is an npm one makes the dependency checks green for npm
+// and silent for everything else; before this section existed, that
+// silence was indistinguishable from a clean scan. The inventory is
+// a read-only walk of the target (never a build, never a lockfile
+// generation — see docs/plan-coverage-expansion.md), and coverage is
+// derived from it plus whatever the SBOM identified from artifacts.
+
+/// Ecosystems coverage is reported for, in report order. Names match
+/// OSV's ecosystem strings where OSV has one.
+pub const COVERAGE_ECOSYSTEMS: &[&str] = &[
+    "crates.io", "npm", "PyPI", "Maven", "Go", "RubyGems", "Packagist",
+    "NuGet", "Hex", "Pub",
+];
+
+fn lockfile_ecosystem(name: &str) -> Option<&'static str> {
+    match name {
+        "Cargo.lock" => Some("crates.io"),
+        "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" => Some("npm"),
+        // osv-scanner parses requirements.txt directly, so for
+        // coverage purposes it counts as a machine-readable source
+        // of pinned versions, like the true lockfiles below.
+        "poetry.lock" | "Pipfile.lock" | "uv.lock" | "pdm.lock" => Some("PyPI"),
+        "pom.xml" | "gradle.lockfile" | "buildscript-gradle.lockfile"
+        | "verification-metadata.xml" => Some("Maven"),
+        "go.sum" => Some("Go"),
+        "Gemfile.lock" => Some("RubyGems"),
+        "composer.lock" => Some("Packagist"),
+        "packages.lock.json" => Some("NuGet"),
+        "mix.lock" => Some("Hex"),
+        "pubspec.lock" => Some("Pub"),
+        _ => None,
+    }
+}
+
+fn manifest_ecosystem(name: &str) -> Option<&'static str> {
+    match name {
+        "Cargo.toml" => Some("crates.io"),
+        "package.json" => Some("npm"),
+        "pyproject.toml" | "setup.py" | "Pipfile" => Some("PyPI"),
+        "build.gradle" | "build.gradle.kts" | "settings.gradle"
+        | "settings.gradle.kts" => Some("Maven"),
+        "go.mod" => Some("Go"),
+        "Gemfile" => Some("RubyGems"),
+        "composer.json" => Some("Packagist"),
+        _ => None,
+    }
+}
+
+const WALK_SKIP_DIRS: &[&str] = &[
+    ".git", "node_modules", "target", "vendor", "__pycache__", ".venv",
+];
+
+/// Relative paths of every file under root (sorted, bounded).
+fn walk_files(root: &Path) -> Vec<String> {
+    fn rec(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
+        if depth > 8 || out.len() > 20_000 {
+            return;
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                if !WALK_SKIP_DIRS.contains(&name.as_str()) {
+                    rec(&entry.path(), &rel, depth + 1, out);
+                }
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    rec(root, "", 0, &mut out);
+    out
+}
+
+fn is_plain_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+}
+
+/// Classify a Cargo version requirement. Only an explicit `=x.y.z`
+/// is an exact pin: a bare "1.2" is a caret range in Cargo
+/// semantics, and matching a range against a vulnerability DB
+/// without resolving it would invent a version the target may not
+/// use. Everything else is reported unresolved, with the reason.
+fn cargo_requirement(req: &str) -> (Option<String>, Option<String>) {
+    let s = req.trim();
+    if s.is_empty() {
+        return (None, Some("empty version requirement".into()));
+    }
+    if s.contains(',') {
+        return (
+            None,
+            Some(format!(
+                "version requirement \"{s}\" has multiple comparators; not a single exact pin"
+            )),
+        );
+    }
+    if let Some(v) = s.strip_prefix('=') {
+        let v = v.trim();
+        if is_plain_version(v) {
+            return (Some(v.to_string()), None);
+        }
+        return (None, Some(format!("version requirement \"{s}\" is not a plain version")));
+    }
+    if s.starts_with(['<', '>', '~', '^']) || s.contains('*') {
+        return (
+            None,
+            Some(format!(
+                "version requirement \"{s}\" is a range, not an exact pin"
+            )),
+        );
+    }
+    (
+        None,
+        Some(format!(
+            "version requirement \"{s}\" is a range (Cargo caret semantics), not an exact pin"
+        )),
+    )
+}
+
+/// Classify a Gradle version string. Plain versions are Gradle's
+/// "required" versions and are treated as exact pins for this
+/// best-effort fallback; dynamic (`+`), ranged (`[1.0,2.0)`),
+/// `latest.*` and mutable `-SNAPSHOT` versions are not.
+fn gradle_version(v: &str) -> (Option<String>, Option<String>) {
+    let s = v.trim();
+    if s.is_empty() {
+        return (None, Some("empty version".into()));
+    }
+    if s.contains(['+', '[', ']', '(', ')', '$', ' '])
+        || s.to_ascii_lowercase().starts_with("latest")
+    {
+        return (
+            None,
+            Some(format!("version \"{s}\" is dynamic or a range, not an exact pin")),
+        );
+    }
+    if s.ends_with("-SNAPSHOT") {
+        return (None, Some(format!("version \"{s}\" is a mutable snapshot")));
+    }
+    // Gradle versions may carry qualifiers (31.1-jre, 2.0.Final):
+    // letters are fine as long as the string is a single concrete
+    // version token containing a digit.
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && s.chars().any(|c| c.is_ascii_digit())
+    {
+        return (Some(s.to_string()), None);
+    }
+    (None, Some(format!("version \"{s}\" is not a plain version")))
+}
+
+fn dep_entry(
+    ecosystem: &str,
+    name: &str,
+    declared: &str,
+    exact: Option<String>,
+    reason: Option<String>,
+    manifest: &str,
+) -> Value {
+    let mut d = Map::new();
+    d.insert("ecosystem".into(), Value::String(ecosystem.into()));
+    d.insert("name".into(), Value::String(name.into()));
+    d.insert("declared".into(), Value::String(declared.into()));
+    d.insert(
+        "exact".into(),
+        exact.map(Value::String).unwrap_or(Value::Null),
+    );
+    d.insert(
+        "reason".into(),
+        reason.map(Value::String).unwrap_or(Value::Null),
+    );
+    d.insert("manifest".into(), Value::String(manifest.into()));
+    Value::Object(d)
+}
+
+// --- Cargo.toml (line-based subset parser) ----------------------
+//
+// Handles the shapes dependency declarations actually take:
+// `name = "1.2"`, `name = { version = "=1.2", features = [...] }`
+// (inline tables may span lines), and `[dependencies.name]`
+// sub-tables. Workspace inheritance is resolved against the union
+// of all [workspace.dependencies] tables in the target. This is a
+// best-effort static read, not a TOML implementation.
+
+fn toml_string_value(s: &str) -> Option<String> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        rest.split('"').next().map(|v| v.to_string())
+    } else if let Some(rest) = s.strip_prefix('\'') {
+        rest.split('\'').next().map(|v| v.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract `key = "value"` / `key = true` pairs from an inline table
+/// body (the text between the braces).
+fn inline_table_fields(body: &str) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    for part in body.split(',') {
+        if let Some(eq) = part.find('=') {
+            let key = part[..eq].trim().trim_matches('"').to_string();
+            let val = part[eq + 1..].trim().to_string();
+            if !key.is_empty() {
+                fields.push((key, val));
+            }
+        }
+    }
+    fields
+}
+
+struct CargoDep {
+    name: String,
+    version: Option<String>,
+    package: Option<String>,
+    path: bool,
+    git: bool,
+    workspace: bool,
+}
+
+fn parse_cargo_manifests(
+    files: &[(String, String)],
+) -> (Vec<Value>, Vec<(String, String)>) {
+    // files: (relative path, text). First pass: workspace deps.
+    let mut workspace_reqs: Vec<(String, String)> = Vec::new(); // (name, req string)
+    let mut deps: Vec<Value> = Vec::new();
+    let mut raw: Vec<(String, Vec<CargoDep>)> = Vec::new();
+
+    for (rel, text) in files {
+        let mut section = String::new();
+        let mut subdep: Option<CargoDep> = None;
+        let mut crate_deps: Vec<CargoDep> = Vec::new();
+        let mut pending: Option<(String, String)> = None; // (name, accumulated rhs)
+        let flush_subdep = |subdep: &mut Option<CargoDep>,
+                            crate_deps: &mut Vec<CargoDep>| {
+            if let Some(d) = subdep.take() {
+                crate_deps.push(d);
+            }
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if pending.is_none() && line.starts_with('[') && line.contains(']') {
+                flush_subdep(&mut subdep, &mut crate_deps);
+                section = line
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim()
+                    .to_string();
+                // [dependencies.foo] / [workspace.dependencies.foo]
+                let parts: Vec<&str> = section.split('.').collect();
+                let is_dep_table = |p: &[&str]| -> Option<String> {
+                    if p.len() >= 2
+                        && (p[p.len() - 2] == "dependencies"
+                            || p[p.len() - 2] == "dev-dependencies"
+                            || p[p.len() - 2] == "build-dependencies")
+                    {
+                        Some(p[p.len() - 1].trim_matches('"').to_string())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(name) = is_dep_table(&parts) {
+                    subdep = Some(CargoDep {
+                        name,
+                        version: None,
+                        package: None,
+                        path: false,
+                        git: false,
+                        workspace: false,
+                    });
+                }
+                continue;
+            }
+            let in_deps = section == "dependencies"
+                || section == "dev-dependencies"
+                || section == "build-dependencies"
+                || section == "workspace.dependencies"
+                || (section.starts_with("target.")
+                    && (section.ends_with("dependencies")
+                        || section.ends_with("dev-dependencies")
+                        || section.ends_with("build-dependencies")));
+            // Key/value lines inside a [dependencies.name] sub-table.
+            if let Some(d) = subdep.as_mut() {
+                if let Some(eq) = line.find('=') {
+                    let key = line[..eq].trim();
+                    let val = line[eq + 1..].trim();
+                    match key {
+                        "version" => d.version = toml_string_value(val),
+                        "package" => d.package = toml_string_value(val),
+                        "path" => d.path = true,
+                        "git" => d.git = true,
+                        "workspace" => d.workspace = val.starts_with("true"),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if !in_deps {
+                continue;
+            }
+            // Accumulate multi-line inline tables / arrays.
+            let (name, rhs) = match pending.take() {
+                Some((n, mut acc)) => {
+                    acc.push(' ');
+                    acc.push_str(line);
+                    if acc.matches('{').count() <= acc.matches('}').count()
+                        && acc.matches('[').count() <= acc.matches(']').count()
+                    {
+                        (n, acc)
+                    } else {
+                        pending = Some((n, acc));
+                        continue;
+                    }
+                }
+                None => {
+                    let eq = match line.find('=') {
+                        Some(e) => e,
+                        None => continue,
+                    };
+                    let name = line[..eq].trim().trim_matches('"').to_string();
+                    let rhs = line[eq + 1..].trim().to_string();
+                    if rhs.matches('{').count() > rhs.matches('}').count()
+                        || rhs.matches('[').count() > rhs.matches(']').count()
+                    {
+                        pending = Some((name, rhs));
+                        continue;
+                    }
+                    (name, rhs)
+                }
+            };
+            if section == "workspace.dependencies" {
+                if let Some(v) = toml_string_value(&rhs) {
+                    workspace_reqs.push((name.clone(), v));
+                } else if rhs.starts_with('{') {
+                    let body = rhs.trim_start_matches('{').trim_end_matches('}');
+                    for (k, v) in inline_table_fields(body) {
+                        if k == "version" {
+                            if let Some(vv) = toml_string_value(&v) {
+                                workspace_reqs.push((name.clone(), vv));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut dep = CargoDep {
+                name: name.clone(),
+                version: None,
+                package: None,
+                path: false,
+                git: false,
+                workspace: false,
+            };
+            if let Some(v) = toml_string_value(&rhs) {
+                dep.version = Some(v);
+            } else if rhs.starts_with('{') {
+                let body = rhs.trim_start_matches('{').trim_end_matches('}');
+                for (k, v) in inline_table_fields(body) {
+                    match k.as_str() {
+                        "version" => dep.version = toml_string_value(&v),
+                        "package" => dep.package = toml_string_value(&v),
+                        "path" => dep.path = true,
+                        "git" => dep.git = true,
+                        "workspace" => dep.workspace = v.starts_with("true"),
+                        _ => {}
+                    }
+                }
+            }
+            crate_deps.push(dep);
+        }
+        flush_subdep(&mut subdep, &mut crate_deps);
+        raw.push((rel.clone(), crate_deps));
+    }
+
+    for (rel, crate_deps) in raw {
+        for dep in crate_deps {
+            let real_name = dep.package.clone().unwrap_or_else(|| dep.name.clone());
+            let (declared, exact, reason) = if dep.path {
+                (
+                    String::new(),
+                    None,
+                    Some("path dependency; not a registry release".into()),
+                )
+            } else if dep.git {
+                (
+                    String::new(),
+                    None,
+                    Some("git dependency; not a registry release".into()),
+                )
+            } else if let Some(v) = &dep.version {
+                let (e, r) = cargo_requirement(v);
+                (v.clone(), e, r)
+            } else if dep.workspace {
+                match workspace_reqs.iter().find(|(n, _)| *n == dep.name) {
+                    Some((_, req)) => {
+                        let (e, r) = cargo_requirement(req);
+                        (req.clone(), e, r)
+                    }
+                    None => (
+                        String::new(),
+                        None,
+                        Some(
+                            "version inherited from the workspace, but no matching [workspace.dependencies] entry was found"
+                                .into(),
+                        ),
+                    ),
+                }
+            } else {
+                (
+                    String::new(),
+                    None,
+                    Some("no version declared in the manifest".into()),
+                )
+            };
+            deps.push(dep_entry("crates.io", &real_name, &declared, exact, reason, &rel));
+        }
+    }
+    (deps, workspace_reqs)
+}
+
+// --- Gradle version catalog (libs.versions.toml) ----------------
+
+struct CatalogEntry {
+    group: String,
+    name: String,
+    exact: Option<String>,
+    declared: String,
+    reason: Option<String>,
+}
+
+fn parse_version_catalog(text: &str) -> Vec<(String, CatalogEntry)> {
+    let mut versions: Vec<(String, (Option<String>, Option<String>))> = Vec::new();
+    let mut libraries: Vec<(String, CatalogEntry)> = Vec::new();
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.contains(']') {
+            section = line
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim()
+                .to_string();
+            continue;
+        }
+        let eq = match line.find('=') {
+            Some(e) => e,
+            None => continue,
+        };
+        let key = line[..eq].trim().trim_matches('"').to_string();
+        let rhs = line[eq + 1..].trim().to_string();
+        match section.as_str() {
+            "versions" => {
+                if let Some(v) = toml_string_value(&rhs) {
+                    versions.push((key, gradle_version(&v)));
+                } else {
+                    versions.push((
+                        key,
+                        (
+                            None,
+                            Some("rich version (require/strictly/prefer) is not an exact pin".into()),
+                        ),
+                    ));
+                }
+            }
+            "libraries" => {
+                let entry = if let Some(s) = toml_string_value(&rhs) {
+                    let parts: Vec<&str> = s.split(':').collect();
+                    match parts.len() {
+                        3 => {
+                            let (e, r) = gradle_version(parts[2]);
+                            CatalogEntry {
+                                group: parts[0].into(),
+                                name: parts[1].into(),
+                                exact: e,
+                                declared: parts[2].into(),
+                                reason: r,
+                            }
+                        }
+                        2 => CatalogEntry {
+                            group: parts[0].into(),
+                            name: parts[1].into(),
+                            exact: None,
+                            declared: String::new(),
+                            reason: Some(
+                                "no version in the catalog entry; expected from a platform/BOM".into(),
+                            ),
+                        },
+                        _ => CatalogEntry {
+                            group: String::new(),
+                            name: key.clone(),
+                            exact: None,
+                            declared: s.clone(),
+                            reason: Some("unrecognized catalog entry shape".into()),
+                        },
+                    }
+                } else if rhs.starts_with('{') {
+                    let body = rhs.trim_start_matches('{').trim_end_matches('}');
+                    let fields = inline_table_fields(body);
+                    let get = |k: &str| {
+                        fields
+                            .iter()
+                            .find(|(fk, _)| fk == k)
+                            .and_then(|(_, v)| toml_string_value(v))
+                    };
+                    let (group, name) = match get("module") {
+                        Some(m) => {
+                            let mut it = m.splitn(2, ':');
+                            (
+                                it.next().unwrap_or("").to_string(),
+                                it.next().unwrap_or("").to_string(),
+                            )
+                        }
+                        None => (
+                            get("group").unwrap_or_default(),
+                            get("name").unwrap_or_else(|| key.clone()),
+                        ),
+                    };
+                    let (declared, exact, reason) =
+                        if let Some(v) = get("version") {
+                            let (e, r) = gradle_version(&v);
+                            (v, e, r)
+                        } else if let Some(r) = fields
+                            .iter()
+                            .find(|(fk, _)| fk == "version.ref")
+                            .and_then(|(_, v)| toml_string_value(v))
+                        {
+                            match versions.iter().find(|(n, _)| *n == r) {
+                                Some((_, (e, rsn))) => (
+                                    e.clone().unwrap_or_default(),
+                                    e.clone(),
+                                    rsn.clone(),
+                                ),
+                                None => (
+                                    String::new(),
+                                    None,
+                                    Some(format!(
+                                        "version.ref \"{r}\" not found in the catalog's [versions]"
+                                    )),
+                                ),
+                            }
+                        } else {
+                            (
+                                String::new(),
+                                None,
+                                Some(
+                                    "no version in the catalog entry; expected from a platform/BOM"
+                                        .into(),
+                                ),
+                            )
+                        };
+                    CatalogEntry { group, name, exact, declared, reason }
+                } else {
+                    CatalogEntry {
+                        group: String::new(),
+                        name: key.clone(),
+                        exact: None,
+                        declared: rhs.clone(),
+                        reason: Some("unrecognized catalog entry shape".into()),
+                    }
+                };
+                libraries.push((key, entry));
+            }
+            _ => {}
+        }
+    }
+    libraries
+}
+
+// --- build.gradle / build.gradle.kts (line-based subset) --------
+
+const GRADLE_CONFIGS: &[&str] = &[
+    "implementation", "api", "compileOnly", "compileOnlyApi", "runtimeOnly",
+    "testImplementation", "testRuntimeOnly", "testCompileOnly",
+    "annotationProcessor", "kapt", "classpath", "apiElements",
+    "runtimeElements",
+];
+
+fn quoted_strings(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            let mut s = String::new();
+            for c2 in chars.by_ref() {
+                if c2 == c {
+                    break;
+                }
+                s.push(c2);
+            }
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn catalog_lookup<'a>(
+    catalog: &'a [(String, CatalogEntry)],
+    accessor: &str,
+) -> Option<&'a CatalogEntry> {
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let want = norm(accessor);
+    catalog
+        .iter()
+        .find(|(alias, _)| norm(alias) == want)
+        .map(|(_, e)| e)
+}
+
+fn parse_gradle_build(
+    text: &str,
+    rel: &str,
+    catalog: &[(String, CatalogEntry)],
+    catalog_rel: Option<&str>,
+    deps: &mut Vec<Value>,
+) {
+    let mut bom_seen = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("//") || line.is_empty() {
+            continue;
+        }
+        let is_platform = line.contains("platform(") || line.contains("enforcedPlatform(");
+        let has_config = GRADLE_CONFIGS.iter().any(|c| {
+            line.contains(&format!("{c}("))
+                || line.contains(&format!("{c} "))
+                || line.contains(&format!("{c}\""))
+                || line.contains(&format!("{c}'"))
+        });
+        if !is_platform && !has_config {
+            continue;
+        }
+        // Catalog accessor: implementation(libs.foo.bar)
+        if let Some(idx) = line.find("libs.") {
+            let rest = &line[idx + 5..];
+            let accessor: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .collect();
+            if !accessor.is_empty() && !accessor.starts_with("versions") {
+                match catalog_lookup(catalog, &accessor) {
+                    Some(e) => deps.push(dep_entry(
+                        "Maven",
+                        &format!("{}:{}", e.group, e.name),
+                        &e.declared,
+                        e.exact.clone(),
+                        e.reason.clone(),
+                        catalog_rel.unwrap_or(rel),
+                    )),
+                    None => deps.push(dep_entry(
+                        "Maven",
+                        &accessor,
+                        "",
+                        None,
+                        Some(
+                            "version catalog reference, but no matching entry in gradle/libs.versions.toml"
+                                .into(),
+                        ),
+                        rel,
+                    )),
+                }
+                continue;
+            }
+        }
+        if line.contains("project(") || line.contains("files(") || line.contains("fileTree(") {
+            continue; // internal / local dependencies are not ecosystem packages
+        }
+        let strings = quoted_strings(line);
+        // Map notation: group: 'g', name: 'n', version: 'v'
+        if line.contains("group") && line.contains("name") && strings.len() >= 2 {
+            let version = if line.contains("version") && strings.len() >= 3 {
+                Some(strings[2].clone())
+            } else {
+                None
+            };
+            let name = format!("{}:{}", strings[0], strings[1]);
+            match version {
+                Some(v) => {
+                    let (e, r) = gradle_version(&v);
+                    deps.push(dep_entry("Maven", &name, &v, e, r, rel));
+                }
+                None => deps.push(dep_entry(
+                    "Maven",
+                    &name,
+                    "",
+                    None,
+                    Some("no version declared; expected from a platform/BOM or constraint".into()),
+                    rel,
+                )),
+            }
+            continue;
+        }
+        let first = match strings.first() {
+            Some(s) => s.clone(),
+            None => continue,
+        };
+        if first.contains('$') {
+            deps.push(dep_entry(
+                "Maven",
+                &first,
+                "",
+                None,
+                Some("interpolated coordinate; the version is a variable, not a literal".into()),
+                rel,
+            ));
+            continue;
+        }
+        let parts: Vec<&str> = first.split(':').collect();
+        if is_platform {
+            bom_seen = true;
+            deps.push(dep_entry(
+                "Maven",
+                &first,
+                "",
+                None,
+                Some(
+                    "platform/BOM import; the versions it manages are not visible in this file"
+                        .into(),
+                ),
+                rel,
+            ));
+            continue;
+        }
+        match parts.len() {
+            3 => {
+                let (e, r) = gradle_version(parts[2]);
+                deps.push(dep_entry(
+                    "Maven",
+                    &format!("{}:{}", parts[0], parts[1]),
+                    parts[2],
+                    e,
+                    r,
+                    rel,
+                ));
+            }
+            2 => {
+                deps.push(dep_entry(
+                    "Maven",
+                    &format!("{}:{}", parts[0], parts[1]),
+                    "",
+                    None,
+                    Some(if bom_seen {
+                        "no version declared; expected from the platform/BOM imported above"
+                            .into()
+                    } else {
+                        "no version declared; expected from a platform/BOM or constraint".into()
+                    }),
+                    rel,
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Walk the target once and describe what dependency evidence it
+/// holds: lockfiles and manifests per ecosystem, plus the parsed
+/// dependency declarations of the manifest formats the fallback
+/// understands (Cargo.toml, Gradle). Pure file reading — nothing in
+/// the target is executed or resolved.
+pub fn inventory_target(target: &Path) -> Value {
+    let mut lockfiles: Map<String, Value> = Map::new();
+    let mut manifests: Map<String, Value> = Map::new();
+    let push = |map: &mut Map<String, Value>, eco: &str, rel: &str| {
+        let arr = map
+            .entry(eco.to_string())
+            .or_insert_with(|| Value::Array(vec![]));
+        if let Some(a) = arr.as_array_mut() {
+            a.push(Value::String(rel.to_string()));
+        }
+    };
+    let files = walk_files(target);
+    let mut cargo_files: Vec<(String, String)> = Vec::new();
+    let mut catalog: Vec<(String, CatalogEntry)> = Vec::new();
+    let mut catalog_rel: Option<String> = None;
+    let mut gradle_files: Vec<(String, String)> = Vec::new();
+    for rel in &files {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if name == "requirements.txt" || (name.starts_with("requirements") && name.ends_with(".txt")) {
+            push(&mut lockfiles, "PyPI", rel);
+            continue;
+        }
+        if let Some(eco) = lockfile_ecosystem(name) {
+            push(&mut lockfiles, eco, rel);
+        }
+        if let Some(eco) = manifest_ecosystem(name) {
+            push(&mut manifests, eco, rel);
+        }
+        if name == "Cargo.toml" {
+            if let Ok(text) = std::fs::read_to_string(target.join(rel)) {
+                cargo_files.push((rel.clone(), text));
+            }
+        }
+        if rel.ends_with("gradle/libs.versions.toml") || name == "libs.versions.toml" {
+            if let Ok(text) = std::fs::read_to_string(target.join(rel)) {
+                catalog = parse_version_catalog(&text);
+                catalog_rel = Some(rel.clone());
+                push(&mut manifests, "Maven", rel);
+            }
+        }
+        if name == "build.gradle" || name == "build.gradle.kts" {
+            if let Ok(text) = std::fs::read_to_string(target.join(rel)) {
+                gradle_files.push((rel.clone(), text));
+            }
+        }
+    }
+    let (mut deps, _) = parse_cargo_manifests(&cargo_files);
+    for (rel, text) in &gradle_files {
+        parse_gradle_build(text, rel, &catalog, catalog_rel.as_deref(), &mut deps);
+    }
+    let mut inv = Map::new();
+    inv.insert("lockfiles".into(), Value::Object(lockfiles));
+    inv.insert("manifests".into(), Value::Object(manifests));
+    inv.insert("deps".into(), Value::Array(deps));
+    Value::Object(inv)
+}
+
+/// The inventory for a run: the copy the harness prepared into the
+/// output directory before the container ran, if there is one,
+/// otherwise a fresh walk of the target.
+pub fn load_inventory(out_dir: &Path, target: &str) -> Value {
+    let prepared = out_dir.join("manifest-inventory.json");
+    if let Ok(text) = std::fs::read_to_string(&prepared) {
+        if let Ok(v) = serde_json::from_str(&text) {
+            return v;
+        }
+    }
+    inventory_target(Path::new(target))
+}
+
+/// Exact-pinned dependencies from the inventory, as (ecosystem,
+/// name, version) triples.
+pub fn exact_pins(inv: &Value) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if let Some(deps) = inv.get("deps").and_then(Value::as_array) {
+        for d in deps {
+            if let (Some(eco), Some(name), Some(exact)) = (
+                d.get("ecosystem").and_then(Value::as_str),
+                d.get("name").and_then(Value::as_str),
+                d.get("exact").and_then(Value::as_str),
+            ) {
+                out.push((eco.to_string(), name.to_string(), exact.to_string()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Build the CycloneDX document the manifest fallback feeds to
+/// osv-scanner: exactly the exact-pinned direct dependencies,
+/// nothing resolved, nothing invented.
+pub fn manifest_sbom(inv: &Value) -> Value {
+    let mut components = Vec::new();
+    for (eco, name, version) in exact_pins(inv) {
+        let mut c = Map::new();
+        c.insert("type".into(), Value::String("library".into()));
+        c.insert("name".into(), Value::String(name.clone()));
+        c.insert("version".into(), Value::String(version.clone()));
+        let purl = match eco.as_str() {
+            "crates.io" => format!("pkg:cargo/{name}@{version}"),
+            "Maven" => {
+                let mut it = name.splitn(2, ':');
+                let group = it.next().unwrap_or("");
+                let artifact = it.next().unwrap_or("");
+                c.insert("group".into(), Value::String(group.into()));
+                c.insert("name".into(), Value::String(artifact.into()));
+                format!("pkg:maven/{group}/{artifact}@{version}")
+            }
+            _ => format!("pkg:generic/{name}@{version}"),
+        };
+        c.insert("purl".into(), Value::String(purl));
+        components.push(Value::Object(c));
+    }
+    let mut doc = Map::new();
+    doc.insert("bomFormat".into(), Value::String("CycloneDX".into()));
+    doc.insert("specVersion".into(), Value::String("1.5".into()));
+    doc.insert("version".into(), Value::from(1));
+    doc.insert("components".into(), Value::Array(components));
+    Value::Object(doc)
+}
+
+/// Prepare the manifest fallback for a run: inventory the target
+/// and write the inventory into the output directory, where the
+/// scan container can read it from /out. The exact-pin SBOM input
+/// is written only when there is at least one exact pin to check —
+/// its absence is the scan script's signal to skip the scanner.
+/// Returns the inventory.
+pub fn prepare_manifest_scan(target: &Path, out_dir: &Path) -> Value {
+    let inv = inventory_target(target);
+    let _ = std::fs::write(
+        out_dir.join("manifest-inventory.json"),
+        serde_json::to_string_pretty(&inv).unwrap_or_default(),
+    );
+    if !exact_pins(&inv).is_empty() {
+        let sbom = manifest_sbom(&inv);
+        let _ = std::fs::write(
+            out_dir.join("osv-manifest-input.cdx.json"),
+            serde_json::to_string_pretty(&sbom).unwrap_or_default(),
+        );
+    }
+    inv
+}
+
+/// What the prepared inventory says about the manifest fallback:
+/// (manifests seen, parsed dependency declarations, exact pins).
+fn manifest_inventory_stats(out_dir: &Path) -> Option<(usize, usize, usize)> {
+    let text = std::fs::read_to_string(out_dir.join("manifest-inventory.json")).ok()?;
+    let inv: Value = serde_json::from_str(&text).ok()?;
+    let mut manifest_count = 0;
+    if let Some(m) = inv.get("manifests").and_then(Value::as_object) {
+        for (eco, files) in m {
+            if eco == "crates.io" || eco == "Maven" {
+                manifest_count += files.as_array().map(|a| a.len()).unwrap_or(0);
+            }
+        }
+    }
+    let dep_count = inv
+        .get("deps")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let pin_count = exact_pins(&inv).len();
+    Some((manifest_count, dep_count, pin_count))
+}
+
+fn purl_ecosystem(purl: &str) -> Option<&'static str> {
+    let rest = purl.strip_prefix("pkg:")?;
+    let kind = rest.split('/').next()?;
+    match kind {
+        "cargo" => Some("crates.io"),
+        "npm" => Some("npm"),
+        "pypi" => Some("PyPI"),
+        "maven" => Some("Maven"),
+        "golang" => Some("Go"),
+        "gem" => Some("RubyGems"),
+        "composer" => Some("Packagist"),
+        "nuget" => Some("NuGet"),
+        "hex" => Some("Hex"),
+        "pub" => Some("Pub"),
+        _ => None,
+    }
+}
+
+/// Per-ecosystem coverage for the report. An ecosystem counts as
+/// `scanned` only when a machine-readable source of pinned versions
+/// (a lockfile, or an equivalent the dependency checks parse) was
+/// present. Manifests without lockfiles yield `partial` when some
+/// exact pins or artifact-identified packages could still be
+/// checked, and `not_covered` when nothing could. Ecosystems with
+/// no evidence in the target get no entry at all.
+pub fn build_coverage(out_dir: &Path, target: &str) -> Map<String, Value> {
+    let inv = load_inventory(out_dir, target);
+    // Packages the SBOM identified from artifacts in the target
+    // (archives, binaries), per ecosystem.
+    let mut artifact_counts: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(out_dir.join("sbom.cdx.json")) {
+        if let Ok(sbom) = serde_json::from_str::<Value>(&text) {
+            if let Some(components) = sbom.get("components").and_then(Value::as_array) {
+                for c in components {
+                    if let Some(purl) = c.get("purl").and_then(Value::as_str) {
+                        if let Some(eco) = purl_ecosystem(purl) {
+                            *artifact_counts.entry(eco.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let deps = inv
+        .get("deps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut coverage = Map::new();
+    for eco in COVERAGE_ECOSYSTEMS {
+        let lockfiles = inv
+            .get("lockfiles")
+            .and_then(|m| m.get(*eco))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let manifests = inv
+            .get("manifests")
+            .and_then(|m| m.get(*eco))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let eco_deps: Vec<&Value> = deps
+            .iter()
+            .filter(|d| d.get("ecosystem").and_then(Value::as_str) == Some(eco))
+            .collect();
+        let exact_count = eco_deps
+            .iter()
+            .filter(|d| d.get("exact").and_then(Value::as_str).is_some())
+            .count();
+        let unresolved: Vec<Value> = eco_deps
+            .iter()
+            .filter(|d| d.get("exact").and_then(Value::as_str).is_none())
+            .map(|d| {
+                let mut u = Map::new();
+                u.insert(
+                    "name".into(),
+                    d.get("name").cloned().unwrap_or(Value::Null),
+                );
+                u.insert(
+                    "declared".into(),
+                    d.get("declared").cloned().unwrap_or(Value::Null),
+                );
+                u.insert(
+                    "reason".into(),
+                    d.get("reason").cloned().unwrap_or(Value::Null),
+                );
+                u.insert(
+                    "manifest".into(),
+                    d.get("manifest").cloned().unwrap_or(Value::Null),
+                );
+                Value::Object(u)
+            })
+            .collect();
+        let artifacts = artifact_counts.get(*eco).copied().unwrap_or(0);
+        let strs = |v: &Vec<Value>| -> Vec<Value> {
+            v.iter()
+                .filter_map(|x| x.as_str().map(|s| Value::String(s.into())))
+                .collect()
+        };
+        let mut entry = Map::new();
+        if !lockfiles.is_empty() {
+            entry.insert("status".into(), Value::String("scanned".into()));
+            let mut basis = strs(&lockfiles);
+            if artifacts > 0 {
+                basis.push(Value::String(
+                    "sbom.cdx.json (packages identified by syft)".into(),
+                ));
+            }
+            entry.insert("basis".into(), Value::Array(basis));
+            entry.insert("unresolved".into(), Value::Array(vec![]));
+        } else if exact_count > 0 {
+            entry.insert("status".into(), Value::String("partial".into()));
+            let mut basis = strs(&manifests);
+            basis.push(Value::String(
+                "exact-pinned direct dependencies from the manifests (osv-manifest)".into(),
+            ));
+            entry.insert("basis".into(), Value::Array(basis));
+            entry.insert("unresolved".into(), Value::Array(unresolved));
+            entry.insert(
+                "reason".into(),
+                Value::String(
+                    "no lockfile; only exact-pinned direct dependencies were checked — \
+                     transitive dependencies and non-exact declarations are unresolved"
+                        .into(),
+                ),
+            );
+        } else if artifacts > 0 {
+            entry.insert("status".into(), Value::String("partial".into()));
+            entry.insert(
+                "basis".into(),
+                Value::Array(vec![Value::String(
+                    "sbom.cdx.json (packages identified by syft from artifacts in the target)"
+                        .into(),
+                )]),
+            );
+            entry.insert("unresolved".into(), Value::Array(unresolved));
+            entry.insert(
+                "reason".into(),
+                Value::String(
+                    "no lockfile or manifest pins; packages were identified from artifacts \
+                     (archives, binaries) present in the target"
+                        .into(),
+                ),
+            );
+        } else if !manifests.is_empty() || !eco_deps.is_empty() {
+            entry.insert("status".into(), Value::String("not_covered".into()));
+            entry.insert("basis".into(), Value::Array(strs(&manifests)));
+            entry.insert("unresolved".into(), Value::Array(unresolved));
+            entry.insert(
+                "reason".into(),
+                Value::String(
+                    "manifests are present but there is no lockfile and no exact-pinned \
+                     dependency the fallback can check"
+                        .into(),
+                ),
+            );
+        } else {
+            continue;
+        }
+        coverage.insert(eco.to_string(), Value::Object(entry));
+    }
+    coverage
+}
+
 // ---------------------------------------------------------------- normalize
 
 pub fn normalize(
@@ -1234,13 +2504,25 @@ pub fn normalize(
                 .unwrap_or(false)
         })
         .count();
-    let overall = if !tools.is_empty() && ok == tools.len() {
+    let mut overall = if !tools.is_empty() && ok == tools.len() {
         "complete"
     } else if ok > 0 {
         "partial"
     } else {
         "failed"
     };
+    // Coverage honesty: a run whose checks all passed but which
+    // could not look at some ecosystem present in the target
+    // (manifests without a lockfile, say) must not call itself
+    // complete — the same rule traffic-audit applies to
+    // uninspected traffic.
+    let coverage = build_coverage(out_dir, target);
+    let coverage_gap = coverage.values().any(|e| {
+        e.get("status").and_then(Value::as_str) != Some("scanned")
+    });
+    if overall == "complete" && coverage_gap {
+        overall = "partial";
+    }
     let total_findings: usize = tools
         .values()
         .map(|e| {
@@ -1267,6 +2549,7 @@ pub fn normalize(
     report.insert("timed_out".into(), Value::Bool(timed_out));
     report.insert("status".into(), Value::String(overall.into()));
     report.insert("tools".into(), Value::Object(tools));
+    report.insert("coverage".into(), Value::Object(coverage));
     report.insert("summary".into(), Value::Object(summary));
     if let Some(prov) = provenance {
         report.insert("provenance".into(), prov);

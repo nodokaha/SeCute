@@ -85,6 +85,11 @@ fn main() {
         eprintln!("{msg}");
         std::process::exit(1);
     }
+    if h::profile_tools(&profile).contains(&"sca-manifest") {
+        // Inventory the target on the host and stage the
+        // exact-pin SBOM where the container reads /out.
+        h::prepare_manifest_scan(&target, &out_dir);
+    }
     let started_at = h::now_iso_seconds();
     let (exit_code, log, timed_out) =
         h::run_container(&target_str, &out_str, &profile, &network, timeout);

@@ -48,12 +48,16 @@ fn clean_run_is_complete() {
             ("gitleaks.exit", "0".into()),
             ("osv.exit", "0".into()),
             ("osv.json", json!({"results": []}).to_string()),
+            ("osv-manifest.exit", "0".into()),
+            ("osv-manifest.json", json!({"results": []}).to_string()),
+            ("manifest-inventory.json", json!({"lockfiles": {}, "manifests": {}, "deps": []}).to_string().into()),
         ],
         "repo",
     );
     assert_eq!(r["status"], "complete");
     assert_eq!(status(&r, "gitleaks"), "passed");
     assert_eq!(status(&r, "osv-scanner"), "passed");
+    assert_eq!(status(&r, "sca-manifest"), "not_applicable");
     assert_eq!(r["summary"]["total_findings"], 0);
 }
 
@@ -73,6 +77,12 @@ fn findings_and_failure_make_partial_and_never_leak_secrets() {
                 .to_string(),
             ),
             ("osv.exit", "1".into()),
+            ("osv-manifest.exit", "0".into()),
+            ("osv-manifest.json", json!({"results": []}).to_string()),
+            (
+                "manifest-inventory.json",
+                json!({"lockfiles": {}, "manifests": {}, "deps": []}).to_string(),
+            ),
         ],
         "repo",
     );
@@ -90,6 +100,12 @@ fn broken_json_is_invalid_not_zero_findings() {
             ("gitleaks.exit", "0".into()),
             ("osv.exit", "0".into()),
             ("osv.json", "{not json".into()),
+            ("osv-manifest.exit", "0".into()),
+            ("osv-manifest.json", json!({"results": []}).to_string()),
+            (
+                "manifest-inventory.json",
+                json!({"lockfiles": {}, "manifests": {}, "deps": []}).to_string(),
+            ),
         ],
         "repo",
     );
@@ -116,6 +132,12 @@ fn unexpected_exit_code_is_error_even_with_parseable_output() {
             ("gitleaks.exit", "0".into()),
             ("osv.exit", "127".into()),
             ("osv.json", json!({"results": []}).to_string()),
+            ("osv-manifest.exit", "0".into()),
+            ("osv-manifest.json", json!({"results": []}).to_string()),
+            (
+                "manifest-inventory.json",
+                json!({"lockfiles": {}, "manifests": {}, "deps": []}).to_string(),
+            ),
         ],
         "repo",
     );
@@ -574,6 +596,7 @@ fn full_profile_is_the_union_and_builds_all_tools() {
     let mut union = vec![
         "gitleaks",
         "osv-scanner",
+        "sca-manifest",
         "syft",
         "grype",
         "opengrep",
@@ -585,6 +608,7 @@ fn full_profile_is_the_union_and_builds_all_tools() {
     for marker in [
         "gitleaks",
         "osv-scanner",
+        "--sbom",
         "syft",
         "grype",
         "opengrep scan",
@@ -621,4 +645,472 @@ fn gitleaks_scans_the_working_tree_not_git_history() {
     let script = h::build_scan_script("repo");
     assert!(script.contains("gitleaks dir /target"));
     assert!(!script.contains("gitleaks detect"));
+}
+
+#[test]
+fn sbom_scan_script_enables_all_syft_catalogers() {
+    let script = h::build_scan_script("sbom");
+    assert!(script.contains("syft dir:/target --catalogers all"));
+}
+
+#[test]
+fn osv_scanner_v2_runs_offline_without_transitive_resolution() {
+    let script = h::build_scan_script("repo");
+    assert!(script.contains(
+        "osv-scanner scan source --recursive --no-ignore --no-resolve --offline"
+    ));
+    assert!(script.contains("--sbom /out/osv-manifest-input.cdx.json"));
+    // The v1 bare invocation must not survive anywhere.
+    assert!(!script.contains("osv-scanner --format json"));
+}
+
+// --- ci (zizmor) -----------------------------------------------------------
+
+fn zizmor_finding(rule: &str, severity: &str, row: u64) -> Value {
+    json!({
+        "ident": rule,
+        "desc": "d",
+        "url": "https://docs.zizmor.sh/audits/",
+        "determinations": {"confidence": "High", "severity": severity,
+                           "persona": "Regular"},
+        "locations": [{
+            "symbolic": {
+                "key": {"Local": {"verbatim_path": "/target/.github/workflows/ci.yml"}},
+                "annotation": "a", "kind": "Primary",
+            },
+            "concrete": {
+                "location": {"start_point": {"row": row, "column": 8}},
+                "feature": "uses: actions/checkout@v4",
+            },
+        }],
+        "ignored": false,
+    })
+}
+
+#[test]
+fn ci_run_normalizes_zizmor_findings() {
+    let r = scenario(
+        "ci",
+        &[
+            ("zizmor.exit", "14".into()),
+            ("zizmor-workflows.txt", "2\n".into()),
+            (
+                "zizmor.json",
+                json!([
+                    zizmor_finding("unpinned-uses", "High", 6),
+                    zizmor_finding("artipacked", "Medium", 6),
+                ])
+                .to_string(),
+            ),
+        ],
+        "ci",
+    );
+    assert_eq!(r["status"], "complete");
+    let tool = &r["tools"]["zizmor"];
+    assert_eq!(tool["status"], "findings");
+    assert_eq!(tool["artifacts"], 2);
+    let first = &tool["findings"][0];
+    assert_eq!(first["rule"], "unpinned-uses");
+    assert_eq!(first["severity"], "high");
+    assert_eq!(first["confidence"], "high");
+    assert_eq!(first["file"], ".github/workflows/ci.yml");
+    assert_eq!(first["line"], 7); // zizmor rows are 0-based
+    assert_eq!(r["summary"]["total_findings"], 2);
+}
+
+#[test]
+fn ci_target_without_workflows_is_not_applicable() {
+    let r = scenario(
+        "cina",
+        &[
+            ("zizmor.exit", "0".into()),
+            ("zizmor-workflows.txt", "0\n".into()),
+            ("zizmor.json", "[]".into()),
+        ],
+        "ci",
+    );
+    let tool = &r["tools"]["zizmor"];
+    assert_eq!(tool["status"], "not_applicable");
+    assert!(tool["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no GitHub Actions workflow files"));
+    assert_eq!(r["status"], "complete");
+}
+
+#[test]
+fn ci_profile_is_zizmor_only_and_stays_out_of_full() {
+    assert_eq!(h::profile_tools("ci"), vec!["zizmor"]);
+    assert!(!h::profile_tools("full").contains(&"zizmor"));
+    let script = h::build_scan_script("ci");
+    assert!(script.contains("zizmor --format json --no-online-audits"));
+    assert!(script.contains("zizmor-workflows.txt"));
+    assert!(script.contains("zizmor --version"));
+}
+
+// --- sca-manifest (manifest fallback) -------------------------------------
+
+fn osv_finding_json(name: &str, version: &str, ecosystem: &str, id: &str) -> String {
+    json!({"results": [{"source": {"path": "/out/osv-manifest-input.cdx.json",
+                                   "type": "sbom"},
+                        "packages": [{
+                            "package": {"name": name, "version": version,
+                                        "ecosystem": ecosystem},
+                            "vulnerabilities": [{
+                                "id": id, "summary": "s",
+                                "severity": [{"type": "CVSS_V3",
+                                              "score": "CVSS:3.1/AV:N"}],
+                            }],
+                        }]}]})
+    .to_string()
+}
+
+#[test]
+fn manifest_fallback_detects_exact_pin_and_reports_the_rest() {
+    let target = temp_dir("mf-target");
+    write_tree(
+        &target,
+        &[(
+            "Cargo.toml",
+            "[dependencies]\nregex = \"=1.5.4\"\nserde = \"1\"\n",
+        )],
+    );
+    let out = temp_dir("mf-out");
+    let inv = h::prepare_manifest_scan(&target, &out);
+    assert_eq!(h::exact_pins(&inv).len(), 1);
+    let input = std::fs::read_to_string(out.join("osv-manifest-input.cdx.json")).unwrap();
+    assert!(input.contains("pkg:cargo/regex@1.5.4"));
+    // Fabricate the scanner's verdict on that input.
+    std::fs::write(out.join("osv-manifest.exit"), "1").unwrap();
+    std::fs::write(
+        out.join("osv-manifest.json"),
+        osv_finding_json("regex", "1.5.4", "crates.io", "RUSTSEC-2022-0013"),
+    )
+    .unwrap();
+    std::fs::write(out.join("gitleaks.exit"), "0").unwrap();
+    std::fs::write(out.join("osv.exit"), "0").unwrap();
+    std::fs::write(out.join("osv.json"), json!({"results": []}).to_string()).unwrap();
+    let r = h::normalize(
+        &out,
+        target.to_str().unwrap(),
+        "repo",
+        Some(0),
+        "",
+        false,
+        None,
+    );
+    let tool = &r["tools"]["sca-manifest"];
+    assert_eq!(tool["status"], "findings");
+    assert_eq!(tool["artifacts"], 1);
+    assert_eq!(tool["findings"][0]["id"], "RUSTSEC-2022-0013");
+    assert_eq!(tool["findings"][0]["package"], "regex");
+    // Coverage tells the other half of the story: serde was seen
+    // but could not be checked.
+    let rust = &r["coverage"]["crates.io"];
+    assert_eq!(rust["status"], "partial");
+    assert_eq!(rust["unresolved"][0]["name"], "serde");
+    assert_eq!(r["status"], "partial");
+}
+
+#[test]
+fn manifest_fallback_without_manifests_is_not_applicable() {
+    let target = temp_dir("mf-target-none");
+    write_tree(&target, &[("README.md", "hi\n")]);
+    let out = temp_dir("mf-out-none");
+    h::prepare_manifest_scan(&target, &out);
+    // No exact pins -> no scanner input is staged.
+    assert!(!out.join("osv-manifest-input.cdx.json").exists());
+    std::fs::write(out.join("osv-manifest.exit"), "0").unwrap();
+    std::fs::write(out.join("osv-manifest.json"), json!({"results": []}).to_string())
+        .unwrap();
+    std::fs::write(out.join("gitleaks.exit"), "0").unwrap();
+    std::fs::write(out.join("osv.exit"), "0").unwrap();
+    std::fs::write(out.join("osv.json"), json!({"results": []}).to_string()).unwrap();
+    let r = h::normalize(
+        &out,
+        target.to_str().unwrap(),
+        "repo",
+        Some(0),
+        "",
+        false,
+        None,
+    );
+    let tool = &r["tools"]["sca-manifest"];
+    assert_eq!(tool["status"], "not_applicable");
+    assert!(tool["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no Cargo or Gradle manifests"));
+}
+
+#[test]
+fn manifest_fallback_without_exact_pins_is_not_applicable() {
+    let target = temp_dir("mf-target-nopins");
+    write_tree(&target, &[("Cargo.toml", "[dependencies]\nserde = \"1\"\n")]);
+    let out = temp_dir("mf-out-nopins");
+    h::prepare_manifest_scan(&target, &out);
+    assert!(!out.join("osv-manifest-input.cdx.json").exists());
+    std::fs::write(out.join("osv-manifest.exit"), "0").unwrap();
+    std::fs::write(out.join("osv-manifest.json"), json!({"results": []}).to_string())
+        .unwrap();
+    std::fs::write(out.join("gitleaks.exit"), "0").unwrap();
+    std::fs::write(out.join("osv.exit"), "0").unwrap();
+    std::fs::write(out.join("osv.json"), json!({"results": []}).to_string()).unwrap();
+    let r = h::normalize(
+        &out,
+        target.to_str().unwrap(),
+        "repo",
+        Some(0),
+        "",
+        false,
+        None,
+    );
+    let tool = &r["tools"]["sca-manifest"];
+    assert_eq!(tool["status"], "not_applicable");
+    assert!(tool["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no exact-pinned dependencies"));
+    // ...and coverage still records serde as not covered.
+    assert_eq!(r["coverage"]["crates.io"]["status"], "not_covered");
+    assert_eq!(r["status"], "partial");
+}
+
+#[test]
+fn manifest_control_fixture_yields_the_planted_pins() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/manifest-control");
+    let inv = h::inventory_target(&fixture);
+    let pins = h::exact_pins(&inv);
+    assert_eq!(
+        pins,
+        vec![
+            ("Maven".into(), "com.google.guava:guava".into(), "31.1-jre".into()),
+            (
+                "Maven".into(),
+                "org.apache.logging.log4j:log4j-core".into(),
+                "2.14.1".into()
+            ),
+            ("crates.io".into(), "regex".into(), "1.5.4".into()),
+        ]
+    );
+    let deps = inv["deps"].as_array().unwrap();
+    let unresolved_names: Vec<&str> = deps
+        .iter()
+        .filter(|d| d["exact"].is_null())
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(unresolved_names.len(), 5);
+    assert!(unresolved_names.contains(&"serde"));
+    assert!(unresolved_names.contains(&"helper"));
+    assert!(unresolved_names
+        .iter()
+        .any(|n| n.contains("spring-boot-dependencies")));
+    assert!(unresolved_names
+        .iter()
+        .any(|n| n.contains("spring-boot-starter-web")));
+    assert!(unresolved_names.iter().any(|n| n.contains("dynlib")));
+}
+
+// --- coverage ------------------------------------------------------------
+
+fn write_tree(root: &Path, files: &[(&str, &str)]) {
+    for (rel, content) in files {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+fn normalize_on_target(tag: &str, target: &Path, out_files: &[(&str, String)]) -> Value {
+    let out = temp_dir(tag);
+    for (name, content) in out_files {
+        std::fs::write(out.join(name), content).unwrap();
+    }
+    // Mirror a real run: the manifest fallback was prepared
+    // (inventory staged) and produced an empty result.
+    std::fs::write(out.join("osv-manifest.exit"), "0").unwrap();
+    std::fs::write(
+        out.join("osv-manifest.json"),
+        json!({"results": []}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        out.join("manifest-inventory.json"),
+        serde_json::to_string(&h::inventory_target(target)).unwrap(),
+    )
+    .unwrap();
+    h::normalize(
+        &out,
+        target.to_str().unwrap(),
+        "repo",
+        Some(0),
+        "",
+        false,
+        None,
+    )
+}
+
+fn clean_osv_files() -> Vec<(&'static str, String)> {
+    vec![
+        ("gitleaks.exit", "0".into()),
+        ("osv.exit", "0".into()),
+        ("osv.json", json!({"results": []}).to_string()),
+    ]
+}
+
+#[test]
+fn coverage_marks_lockfile_ecosystem_scanned() {
+    let target = temp_dir("cov-target-lock");
+    write_tree(
+        &target,
+        &[
+            ("Cargo.lock", "# lock\n"),
+            ("Cargo.toml", "[dependencies]\nregex = \"1\"\n"),
+            ("extension/package-lock.json", "{}"),
+        ],
+    );
+    let files = clean_osv_files();
+    let r = normalize_on_target("cov-lock", &target, &files);
+    assert_eq!(r["coverage"]["crates.io"]["status"], "scanned");
+    assert_eq!(r["coverage"]["npm"]["status"], "scanned");
+    // A lockfile governs: the run may still call itself complete.
+    assert_eq!(r["status"], "complete");
+}
+
+#[test]
+fn coverage_gap_downgrades_complete_to_partial() {
+    // The local-pass shape: an npm lockfile exists, Rust and Gradle
+    // manifests exist, but neither has a lockfile. Before coverage
+    // existed this run reported complete; the Rust/Gradle silence
+    // must now surface.
+    let target = temp_dir("cov-target-gap");
+    write_tree(
+        &target,
+        &[
+            ("Cargo.toml", "[dependencies]\nserde = \"1\"\n"),
+            ("extension/package-lock.json", "{}"),
+            (
+                "android/build.gradle.kts",
+                "dependencies {\n    implementation(\"com.example:lib:1.+\")\n}\n",
+            ),
+        ],
+    );
+    let files = clean_osv_files();
+    let r = normalize_on_target("cov-gap", &target, &files);
+    assert_eq!(r["coverage"]["npm"]["status"], "scanned");
+    let rust = &r["coverage"]["crates.io"];
+    assert_eq!(rust["status"], "not_covered");
+    let unresolved = rust["unresolved"].as_array().unwrap();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0]["name"], "serde");
+    assert!(unresolved[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("caret"));
+    let maven = &r["coverage"]["Maven"];
+    assert_eq!(maven["status"], "not_covered");
+    assert_eq!(maven["unresolved"][0]["name"], "com.example:lib");
+    assert!(maven["unresolved"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("dynamic"));
+    // Every check passed, yet the run is only partial.
+    assert_eq!(status(&r, "osv-scanner"), "passed");
+    assert_eq!(r["status"], "partial");
+}
+
+#[test]
+fn coverage_exact_pins_make_partial_not_not_covered() {
+    let target = temp_dir("cov-target-pins");
+    write_tree(
+        &target,
+        &[("Cargo.toml", "[dependencies]\nregex = \"=1.5.4\"\nserde = \"1\"\n")],
+    );
+    let files = clean_osv_files();
+    let r = normalize_on_target("cov-pins", &target, &files);
+    let rust = &r["coverage"]["crates.io"];
+    assert_eq!(rust["status"], "partial");
+    assert_eq!(rust["unresolved"].as_array().unwrap().len(), 1);
+    assert_eq!(rust["unresolved"][0]["name"], "serde");
+    assert_eq!(r["status"], "partial");
+}
+
+#[test]
+fn inventory_parses_cargo_and_gradle_manifests() {
+    let target = temp_dir("cov-inventory");
+    write_tree(
+        &target,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\n[workspace.dependencies]\nanyhow = \"1\"\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[dependencies]\nregex = \"=1.5.4\"\nanyhow = { workspace = true }\n\
+                 helper = { path = \"../helper\" }\nserde = { version = \"1\", features = [\"derive\"] }\n",
+            ),
+            (
+                "gradle/libs.versions.toml",
+                "[versions]\nguava = \"31.1-jre\"\n\
+                 [libraries]\nguava = { group = \"com.google.guava\", name = \"guava\", version.ref = \"guava\" }\n",
+            ),
+            (
+                "app/build.gradle.kts",
+                "dependencies {\n\
+                 implementation(\"org.apache.logging.log4j:log4j-core:2.14.1\")\n\
+                 implementation(platform(\"org.springframework.boot:spring-boot-dependencies:3.3.0\"))\n\
+                 implementation(\"org.springframework.boot:spring-boot-starter-web\")\n\
+                 implementation(libs.guava)\n}\n",
+            ),
+        ],
+    );
+    let inv = h::inventory_target(&target);
+    let pins: Vec<(String, String, String)> = h::exact_pins(&inv);
+    assert!(pins.contains(&(
+        "crates.io".into(),
+        "regex".into(),
+        "1.5.4".into()
+    )));
+    assert!(pins.contains(&(
+        "Maven".into(),
+        "org.apache.logging.log4j:log4j-core".into(),
+        "2.14.1".into()
+    )));
+    assert!(pins.contains(&(
+        "Maven".into(),
+        "com.google.guava:guava".into(),
+        "31.1-jre".into()
+    )));
+    let deps = inv["deps"].as_array().unwrap();
+    let unresolved: Vec<(&str, &str)> = deps
+        .iter()
+        .filter(|d| d["exact"].is_null())
+        .map(|d| (d["name"].as_str().unwrap(), d["reason"].as_str().unwrap()))
+        .collect();
+    // anyhow inherits the workspace's caret range; helper is a path
+    // dep; serde's "1" is a range; the BOM and the versionless
+    // starter are unresolvable from the build file alone.
+    assert!(unresolved.iter().any(|(n, r)| *n == "anyhow" && r.contains("caret")));
+    assert!(unresolved.iter().any(|(n, r)| *n == "helper" && r.contains("path")));
+    assert!(unresolved.iter().any(|(n, r)| *n == "serde" && r.contains("caret")));
+    assert!(unresolved
+        .iter()
+        .any(|(n, r)| n.contains("spring-boot-dependencies") && r.contains("BOM")));
+    assert!(unresolved
+        .iter()
+        .any(|(n, r)| n.contains("spring-boot-starter-web") && r.contains("no version")));
+    // The generated SBOM carries exactly the exact pins, as purls.
+    let sbom = h::manifest_sbom(&inv);
+    let purls: Vec<&str> = sbom["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["purl"].as_str().unwrap())
+        .collect();
+    assert_eq!(purls.len(), 3);
+    assert!(purls.contains(&"pkg:cargo/regex@1.5.4"));
+    assert!(purls.contains(&"pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"));
+    assert!(purls.contains(&"pkg:maven/com.google.guava/guava@31.1-jre"));
 }
