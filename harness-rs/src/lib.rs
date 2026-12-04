@@ -24,7 +24,7 @@ pub const REPORT_SCHEMA_VERSION: u64 = 2;
 
 pub fn profiles() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
-        ("repo", vec!["gitleaks", "osv-scanner"]),
+        ("repo", vec!["gitleaks", "osv-scanner", "sca-manifest"]),
         ("sbom", vec!["syft", "grype"]),
         ("sast", vec!["opengrep"]),
         ("iac", vec!["trivy-config"]),
@@ -34,6 +34,7 @@ pub fn profiles() -> Vec<(&'static str, Vec<&'static str>)> {
             vec![
                 "gitleaks",
                 "osv-scanner",
+                "sca-manifest",
                 "syft",
                 "grype",
                 "opengrep",
@@ -62,6 +63,7 @@ pub fn version_command(tool: &str) -> &'static str {
     match tool {
         "gitleaks" => "gitleaks version",
         "osv-scanner" => "osv-scanner --version",
+        "sca-manifest" => "osv-scanner --version",
         "syft" => "syft version",
         "grype" => "grype version",
         "opengrep" => "opengrep --version",
@@ -91,6 +93,13 @@ pub fn tool_spec(tool: &str) -> ToolSpec {
         "osv-scanner" => ToolSpec {
             output: "osv.json",
             exit_file: "osv.exit",
+            ok_exits: &[0, 1],
+            missing_ok_exits: &[],
+            depends_on: None,
+        },
+        "sca-manifest" => ToolSpec {
+            output: "osv-manifest.json",
+            exit_file: "osv-manifest.exit",
             ok_exits: &[0, 1],
             missing_ok_exits: &[],
             depends_on: None,
@@ -425,6 +434,16 @@ pub fn build_scan_script(profile: &str) -> String {
                 .into(),
         );
     }
+    if tools.contains(&"sca-manifest") {
+        // The harness prepared /out/osv-manifest-input.cdx.json
+        // (exact-pinned direct dependencies only) before the
+        // container started; it exists only when there is at
+        // least one exact pin to check.
+        lines.push(
+            "if [ -f /out/osv-manifest-input.cdx.json ]; then osv-scanner --format json --output /out/osv-manifest.json --sbom /out/osv-manifest-input.cdx.json > /out/osv-manifest.log 2>&1; echo $? > /out/osv-manifest.exit; else echo '{\"results\": []}' > /out/osv-manifest.json; echo 0 > /out/osv-manifest.exit; fi"
+                .into(),
+        );
+    }
     if tools.contains(&"syft") {
         lines.push(
             "syft dir:/target -o cyclonedx-json=/out/sbom.cdx.json > /out/syft.log 2>&1; echo $? > /out/syft.exit"
@@ -521,7 +540,7 @@ pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
                 }
             }
         }
-        "osv-scanner" => {
+        "osv-scanner" | "sca-manifest" => {
             for result in raw
                 .get("results")
                 .and_then(Value::as_array)
@@ -901,6 +920,13 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
                 .unwrap_or(0);
             entry.insert("artifacts".into(), Value::from(n));
         }
+        if tool == "sca-manifest" {
+            // artifacts = exact pins actually checked, per the
+            // prepared inventory.
+            if let Some((_, _, pins)) = manifest_inventory_stats(out_dir) {
+                entry.insert("artifacts".into(), Value::from(pins as u64));
+            }
+        }
         if tool == "opengrep" {
             let n = raw
                 .get("paths")
@@ -929,6 +955,26 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
         if !findings.is_empty() {
             entry.insert("status".into(), Value::String("findings".into()));
             return entry;
+        }
+        if tool == "sca-manifest" {
+            // Nothing found. Whether that means "checked and
+            // clean" or "there was nothing this fallback could
+            // check" is decided by the prepared inventory.
+            if let Some((manifests, _deps, pins)) = manifest_inventory_stats(out_dir) {
+                if pins == 0 {
+                    let reason = if manifests == 0 {
+                        "no Cargo or Gradle manifests found in the target"
+                    } else {
+                        "manifests found, but no exact-pinned dependencies to check (see coverage for the unresolved declarations)"
+                    };
+                    entry.insert(
+                        "status".into(),
+                        Value::String("not_applicable".into()),
+                    );
+                    entry.insert("detail".into(), Value::String(reason.into()));
+                    return entry;
+                }
+            }
         }
         // No findings: distinguish "scanned and clean" from "there
         // was nothing for this check to scan" (not_applicable).
@@ -2155,8 +2201,10 @@ pub fn manifest_sbom(inv: &Value) -> Value {
 }
 
 /// Prepare the manifest fallback for a run: inventory the target
-/// and write the inventory plus the exact-pin SBOM into the output
-/// directory, where the scan container can read them from /out.
+/// and write the inventory into the output directory, where the
+/// scan container can read it from /out. The exact-pin SBOM input
+/// is written only when there is at least one exact pin to check —
+/// its absence is the scan script's signal to skip the scanner.
 /// Returns the inventory.
 pub fn prepare_manifest_scan(target: &Path, out_dir: &Path) -> Value {
     let inv = inventory_target(target);
@@ -2164,12 +2212,36 @@ pub fn prepare_manifest_scan(target: &Path, out_dir: &Path) -> Value {
         out_dir.join("manifest-inventory.json"),
         serde_json::to_string_pretty(&inv).unwrap_or_default(),
     );
-    let sbom = manifest_sbom(&inv);
-    let _ = std::fs::write(
-        out_dir.join("osv-manifest-input.cdx.json"),
-        serde_json::to_string_pretty(&sbom).unwrap_or_default(),
-    );
+    if !exact_pins(&inv).is_empty() {
+        let sbom = manifest_sbom(&inv);
+        let _ = std::fs::write(
+            out_dir.join("osv-manifest-input.cdx.json"),
+            serde_json::to_string_pretty(&sbom).unwrap_or_default(),
+        );
+    }
     inv
+}
+
+/// What the prepared inventory says about the manifest fallback:
+/// (manifests seen, parsed dependency declarations, exact pins).
+fn manifest_inventory_stats(out_dir: &Path) -> Option<(usize, usize, usize)> {
+    let text = std::fs::read_to_string(out_dir.join("manifest-inventory.json")).ok()?;
+    let inv: Value = serde_json::from_str(&text).ok()?;
+    let mut manifest_count = 0;
+    if let Some(m) = inv.get("manifests").and_then(Value::as_object) {
+        for (eco, files) in m {
+            if eco == "crates.io" || eco == "Maven" {
+                manifest_count += files.as_array().map(|a| a.len()).unwrap_or(0);
+            }
+        }
+    }
+    let dep_count = inv
+        .get("deps")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let pin_count = exact_pins(&inv).len();
+    Some((manifest_count, dep_count, pin_count))
 }
 
 fn purl_ecosystem(purl: &str) -> Option<&'static str> {
