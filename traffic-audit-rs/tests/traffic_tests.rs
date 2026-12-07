@@ -15,6 +15,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use std::process::Command;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -57,6 +58,17 @@ fn record(url: &str, body: &[u8], extra_headers: &[(&str, &str)]) -> ta::Record 
         &headers,
         body,
     )
+}
+
+#[test]
+fn cli_refuses_host_execution_without_explicit_unsafe_flag() {
+    let output = Command::new(env!("CARGO_BIN_EXE_traffic-audit"))
+        .args(["run", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("--unsafe-host-execution"));
 }
 
 #[test]

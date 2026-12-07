@@ -227,7 +227,10 @@ pub fn build_target_env(
     home: &Path,
 ) -> HashMap<String, String> {
     let mut env = HashMap::from([
-        ("PATH".into(), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()),
+        (
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        ),
         ("HOME".into(), home.to_string_lossy().into_owned()),
         ("TMPDIR".into(), home.to_string_lossy().into_owned()),
         ("LANG".into(), "C.UTF-8".into()),
@@ -241,12 +244,19 @@ pub fn build_target_env(
     ]);
     if let Some(path) = ca_cert {
         let value = path.to_string_lossy().into_owned();
-        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE"] {
+        for key in [
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+        ] {
             env.insert(key.into(), value.clone());
         }
     }
     for canary in canaries {
-        if let (Some(key), Some(value)) = (canary["env"].as_str(), canary["value"].as_str()) {
+        if let (Some(key), Some(value)) =
+            (canary["env"].as_str(), canary["value"].as_str())
+        {
             env.insert(key.into(), value.into());
         }
     }
