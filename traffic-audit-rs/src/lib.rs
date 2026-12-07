@@ -200,6 +200,69 @@ pub fn redact_text(text: &str, canaries: &[Value]) -> String {
     out
 }
 
+/// Redact canaries and common credential patterns before persisting target logs.
+/// Arbitrary application secrets cannot be reliably identified; logs remain sensitive.
+pub fn redact_target_log(text: &str, canaries: &[Value]) -> String {
+    let mut out = redact_text(text, canaries);
+    static AUTH: OnceLock<Regex> = OnceLock::new();
+    static KEY_VALUE: OnceLock<Regex> = OnceLock::new();
+    let auth = AUTH.get_or_init(|| {
+        Regex::new(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;]+").unwrap()
+    });
+    let key_value = KEY_VALUE.get_or_init(|| {
+        Regex::new(
+            r"(?i)((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)[^\s,;]+",
+        )
+        .unwrap()
+    });
+    out = auth.replace_all(&out, "$1<redacted>").into_owned();
+    key_value.replace_all(&out, "$1<redacted>").into_owned()
+}
+
+/// Build a minimal environment; never inherit CI, cloud or user secrets.
+pub fn build_target_env(
+    proxy_url: &str,
+    ca_cert: Option<&Path>,
+    canaries: &[Value],
+    home: &Path,
+) -> HashMap<String, String> {
+    let mut env = HashMap::from([
+        (
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        ),
+        ("HOME".into(), home.to_string_lossy().into_owned()),
+        ("TMPDIR".into(), home.to_string_lossy().into_owned()),
+        ("LANG".into(), "C.UTF-8".into()),
+        ("http_proxy".into(), proxy_url.into()),
+        ("https_proxy".into(), proxy_url.into()),
+        ("HTTP_PROXY".into(), proxy_url.into()),
+        ("HTTPS_PROXY".into(), proxy_url.into()),
+        ("no_proxy".into(), String::new()),
+        ("NO_PROXY".into(), String::new()),
+        ("SECUTE_AUDIT".into(), "traffic".into()),
+    ]);
+    if let Some(path) = ca_cert {
+        let value = path.to_string_lossy().into_owned();
+        for key in [
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+        ] {
+            env.insert(key.into(), value.clone());
+        }
+    }
+    for canary in canaries {
+        if let (Some(key), Some(value)) =
+            (canary["env"].as_str(), canary["value"].as_str())
+        {
+            env.insert(key.into(), value.into());
+        }
+    }
+    env
+}
+
 // ---------------------------------------------------------------- records
 
 #[derive(Clone, Default)]
@@ -2050,32 +2113,18 @@ pub fn run_target(
     let server = ProxyServer::start(port, cfg).expect("proxy must bind");
     let proxy_url = format!("http://{}", server.addr);
 
+    let target_home = out_dir.join("target-home");
+    let _ = std::fs::create_dir_all(&target_home);
+    let target_env = build_target_env(
+        &proxy_url,
+        ca.as_ref().map(|manager| manager.ca_crt.as_path()),
+        &canaries,
+        &target_home,
+    );
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
+    cmd.env_clear().envs(&target_env);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    cmd.env("http_proxy", &proxy_url)
-        .env("https_proxy", &proxy_url)
-        .env("HTTP_PROXY", &proxy_url)
-        .env("HTTPS_PROXY", &proxy_url)
-        .env("no_proxy", "")
-        .env("NO_PROXY", "")
-        .env("SECUTE_AUDIT", "traffic");
-    if let Some(ca) = &ca {
-        for var in [
-            "SSL_CERT_FILE",
-            "REQUESTS_CA_BUNDLE",
-            "NODE_EXTRA_CA_CERTS",
-            "CURL_CA_BUNDLE",
-        ] {
-            cmd.env(var, ca.ca_crt.to_string_lossy().into_owned());
-        }
-    }
-    for c in &canaries {
-        cmd.env(
-            c["env"].as_str().unwrap_or(""),
-            c["value"].as_str().unwrap_or(""),
-        );
-    }
     let mut timed_out = false;
     let mut child_exit: Option<i64> = None;
     match cmd.spawn() {
@@ -2101,6 +2150,8 @@ pub fn run_target(
                         let stderr = t_err.join().unwrap_or_default();
                         let mut log = stdout;
                         log.extend_from_slice(&stderr);
+                        let log = String::from_utf8_lossy(&log);
+                        let log = redact_target_log(&log, &canaries);
                         let _ = std::fs::write(out_dir.join("target.log"), log);
                         break;
                     }

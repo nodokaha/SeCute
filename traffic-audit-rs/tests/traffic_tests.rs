@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +58,42 @@ fn record(url: &str, body: &[u8], extra_headers: &[(&str, &str)]) -> ta::Record 
         &headers,
         body,
     )
+}
+
+#[test]
+fn cli_refuses_host_execution_without_explicit_unsafe_flag() {
+    let output = Command::new(env!("CARGO_BIN_EXE_traffic-audit"))
+        .args(["run", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("--unsafe-host-execution"));
+}
+
+#[test]
+fn target_environment_does_not_inherit_host_secrets_and_log_is_redacted() {
+    let canaries = ta::generate_canaries();
+    let home = temp_dir("target-home");
+    let env = ta::build_target_env(
+        "http://127.0.0.1:12345",
+        Some(Path::new("/tmp/secute-ca.pem")),
+        &canaries,
+        &home,
+    );
+    assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(!env.contains_key("GITHUB_TOKEN"));
+    assert_eq!(env["HOME"], home.to_string_lossy());
+    assert_eq!(env["SSL_CERT_FILE"], "/tmp/secute-ca.pem");
+    assert!(canaries.iter().all(|c| env.contains_key(c["env"].as_str().unwrap())));
+
+    let email = canary_value(&canaries, "email");
+    let log = format!("email={email} Authorization: Bearer abc api_key=xyz password=hunter2");
+    let redacted = ta::redact_target_log(&log, &canaries);
+    assert!(!redacted.contains(&email));
+    assert!(!redacted.contains("Bearer abc"));
+    assert!(!redacted.contains("api_key=xyz"));
+    assert!(!redacted.contains("password=hunter2"));
 }
 
 #[test]

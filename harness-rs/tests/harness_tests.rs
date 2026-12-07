@@ -125,6 +125,42 @@ fn container_timeout_marks_tools_timeout() {
 }
 
 #[test]
+fn timeout_invalidates_parseable_partial_output_even_with_exit_marker() {
+    let r = scenario_timed(
+        "timeout-partial-json",
+        &[
+            ("gitleaks.exit", "0".into()),
+            ("osv.exit", "0".into()),
+            ("osv.json", json!({"results": []}).to_string()),
+            ("osv-manifest.exit", "0".into()),
+            ("osv-manifest.json", json!({"results": []}).to_string()),
+        ],
+        "repo",
+        true,
+    );
+    assert_eq!(r["status"], "failed");
+    assert!(r["tools"]
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|tool| tool["status"] == "timeout"));
+}
+
+#[test]
+fn parseable_output_without_exit_marker_is_not_success() {
+    let r = scenario(
+        "missing-exit-marker",
+        &[("osv.json", json!({"results": []}).to_string())],
+        "repo",
+    );
+    assert_eq!(status(&r, "osv-scanner"), "error");
+    assert!(r["tools"]["osv-scanner"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("completion marker"));
+}
+
+#[test]
 fn unexpected_exit_code_is_error_even_with_parseable_output() {
     let r = scenario(
         "badexit",

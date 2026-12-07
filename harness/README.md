@@ -211,12 +211,18 @@ cargo build --release --manifest-path traffic-audit-rs/Cargo.toml
 # unlisted tracker; only the tracker traffic is flagged
 ./traffic-audit-rs/target/release/traffic-audit demo --out results/
 
-# audit a real command (canaries arrive via SECUTE_CANARY_* env vars;
-# plant them in the app's test data / fixtures)
-./traffic-audit-rs/target/release/traffic-audit run --out results/ \
+# audit a trusted, disposable command only (host execution; not a sandbox).
+# The unsafe flag is mandatory until a container-isolated runner exists.
+./traffic-audit-rs/target/release/traffic-audit run --unsafe-host-execution --out results/ \
     --allow api.example.com --source /path/to/repo \
     -- python3 your_app.py
 ```
+
+Important: the current `run` mode executes the target on the host.
+It is disabled unless `--unsafe-host-execution` is explicitly supplied.
+Do not use it with untrusted repositories or third-party code. The
+minimal child environment and log redaction below are defense in depth,
+not container isolation or network-egress enforcement.
 
 How it works:
 
