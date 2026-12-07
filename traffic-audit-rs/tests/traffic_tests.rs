@@ -60,6 +60,31 @@ fn record(url: &str, body: &[u8], extra_headers: &[(&str, &str)]) -> ta::Record 
 }
 
 #[test]
+fn target_environment_does_not_inherit_host_secrets_and_log_is_redacted() {
+    let canaries = ta::generate_canaries();
+    let home = temp_dir("target-home");
+    let env = ta::build_target_env(
+        "http://127.0.0.1:12345",
+        Some(Path::new("/tmp/secute-ca.pem")),
+        &canaries,
+        &home,
+    );
+    assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(!env.contains_key("GITHUB_TOKEN"));
+    assert_eq!(env["HOME"], home.to_string_lossy());
+    assert_eq!(env["SSL_CERT_FILE"], "/tmp/secute-ca.pem");
+    assert!(canaries.iter().all(|c| env.contains_key(c["env"].as_str().unwrap())));
+
+    let email = canary_value(&canaries, "email");
+    let log = format!("email={email} Authorization: Bearer abc api_key=xyz password=hunter2");
+    let redacted = ta::redact_target_log(&log, &canaries);
+    assert!(!redacted.contains(&email));
+    assert!(!redacted.contains("Bearer abc"));
+    assert!(!redacted.contains("api_key=xyz"));
+    assert!(!redacted.contains("password=hunter2"));
+}
+
+#[test]
 fn canaries_are_unique_and_recognisable() {
     let canaries = ta::generate_canaries();
     let values: Vec<&str> = canaries

@@ -885,6 +885,15 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
     );
     entry.insert("findings".into(), Value::Array(vec![]));
 
+    if timed_out {
+        entry.insert("status".into(), Value::String("timeout".into()));
+        entry.insert(
+            "detail".into(),
+            Value::String("container timed out; this check is incomplete".into()),
+        );
+        return entry;
+    }
+
     let out_path = out_dir.join(spec.output);
     if out_path.exists() {
         let raw: Value = match std::fs::read_to_string(&out_path)
@@ -901,15 +910,24 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
                 return entry;
             }
         };
-        if let Some(code) = exit_code {
-            if !spec.ok_exits.contains(&code) {
+        let code = match exit_code {
+            Some(code) => code,
+            None => {
                 entry.insert("status".into(), Value::String("error".into()));
                 entry.insert(
                     "detail".into(),
-                    Value::String(format!("tool exited with {code}")),
+                    Value::String("tool produced output without a completion marker".into()),
                 );
                 return entry;
             }
+        };
+        if !spec.ok_exits.contains(&code) {
+            entry.insert("status".into(), Value::String("error".into()));
+            entry.insert(
+                "detail".into(),
+                Value::String(format!("tool exited with {code}")),
+            );
+            return entry;
         }
         let findings = extract_findings(tool, &raw);
         entry.insert(

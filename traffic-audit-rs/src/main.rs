@@ -41,6 +41,10 @@ enum Command {
         /// Overall run timeout in seconds
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// Explicitly allow running the target directly on the host.
+        /// This is not a sandbox; use only with trusted, disposable targets.
+        #[arg(long)]
+        unsafe_host_execution: bool,
         /// Target command and its arguments, given after --
         #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -104,8 +108,15 @@ fn main() {
             no_mitm,
             map_host,
             timeout,
+            unsafe_host_execution,
             command,
         } => {
+            if !unsafe_host_execution {
+                eprintln!(
+                    "refusing to execute target on the host; pass --unsafe-host-execution only for trusted, disposable targets (container isolation is not implemented)"
+                );
+                std::process::exit(2);
+            }
             if command.is_empty() {
                 eprintln!("no target command given (use -- <cmd>)");
                 std::process::exit(1);

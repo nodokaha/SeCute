@@ -76,10 +76,12 @@ cargo build --release --manifest-path traffic-audit-rs/Cargo.toml
 ./traffic-audit-rs/target/release/traffic-audit demo --out results/
 
 # 自分のアプリを監査する
-./traffic-audit-rs/target/release/traffic-audit run --out results/ \
+./traffic-audit-rs/target/release/traffic-audit run --unsafe-host-execution --out results/ \
     --allow api.example.com --source /path/to/your/repo \
     -- python3 your_app.py
 ```
+
+この `run` は対象コマンドをホスト上で実行する暫定機能です。第三者のコードや信頼できないリポジトリには使用しないでください。明示的に `--unsafe-host-execution` を指定した場合のみ起動し、ホストの環境変数は対象プロセスへ引き継ぎません。これはコンテナ隔離やネットワーク遮断の代替ではありません。
 
 詳しくは [harness/README.md](harness/README.md) の「Traffic audit」節を参照。
 
@@ -104,7 +106,7 @@ open http://localhost:8080/
 ```
 
 - compose はポートを localhost にだけ bind する。公開ネットワークには出さず、リバースプロキシやアクセス制御の内側で使うこと
-- `SECUTE_API_TOKEN` を設定すると、書き込み系 API（資産登録・取り込み・項目更新）に `X-API-Token` ヘッダーが必須になる
+- `SECUTE_API_TOKEN` は必須です。Compose がコンテナへ渡し、書き込み系 API（資産登録・取り込み・項目更新）では `X-API-Token` ヘッダーを検証します
 - ソース（KEV / OSV）は独立に取り込まれ、片方が失敗しても他方は進む。データはソースごとに保持され、統合ビューはそこから再構築される（実行結果は `GET /api/ingest/runs` で確認できる）
 - 資産にバージョンがあり OSV が影響範囲を公開している場合、範囲で照合する。照合方法と根拠は項目の `match_method` / `match_reason` に残り、自動照合の項目は `unconfirmed` から始まる（確定は人が status を進める）
 
