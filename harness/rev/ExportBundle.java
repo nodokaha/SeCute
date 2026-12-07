@@ -20,6 +20,7 @@ import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressIterator;
 import ghidra.program.model.listing.Data;
+import ghidra.program.model.listing.DataIterator;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.Instruction;
@@ -28,7 +29,6 @@ import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceManager;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolIterator;
-import ghidra.program.util.DefinedDataIterator;
 
 import java.io.FileWriter;
 import java.io.PrintWriter;
@@ -81,11 +81,15 @@ public class ExportBundle extends GhidraScript {
         String sha = args.length > 1 ? args[1] : "";
 
         // ---- global strings: address -> value --------------------
+        // Defined data whose value is a String (string data types
+        // surface their contents as String values).
         Map<Long, String> stringsByAddr = new TreeMap<>();
-        for (Data d : DefinedDataIterator.definedStrings(currentProgram)) {
+        DataIterator dit = currentProgram.getListing().getDefinedData(true);
+        while (dit.hasNext()) {
+            Data d = dit.next();
             Object v = d.getValue();
-            if (v != null) {
-                stringsByAddr.put(d.getAddress().getOffset(), v.toString());
+            if (v instanceof String) {
+                stringsByAddr.put(d.getAddress().getOffset(), (String) v);
             }
         }
 
@@ -262,13 +266,5 @@ public class ExportBundle extends GhidraScript {
             w.print(out);
         }
         println("ExportBundle: wrote " + outPath + " (" + functions.size() + " functions)");
-    }
-
-    private String getGhidraVersion() {
-        try {
-            return ghidra.framework.Application.getApplicationVersion();
-        } catch (Exception e) {
-            return "";
-        }
     }
 }
