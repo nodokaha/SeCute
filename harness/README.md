@@ -81,6 +81,33 @@ check. CI exercises this deterministically against
 `examples/code-fix-control` with a canned proposal
 (`scripts/assert_code_fix_control.py`).
 
+## Triage mode (reachability ordering for SCA findings)
+
+```bash
+seccheck triage --target app --report out/report.json [--llm]
+```
+
+Triage orders a report's package findings by likely
+reachability so the findings a human should look at first come
+first (design: `docs/plan-triage.md`, in the shape of OWASP
+Xpsd's funnel). The deterministic stage resolves each package's
+import names (including renames such as PyYAML → `yaml`) and
+searches first-party source — dependency directories and
+manifests are never evidence — for import sites. Findings are
+`used_directly` (with file:line evidence) or
+`no_direct_use_found`. With `--llm` and `SECUTE_LLM_*`
+configured, directly used findings additionally get an LLM
+reachability judgment, and a `not_reachable` verdict is
+re-examined by an adversarial second pass whose disagreement
+wins. The output is a separate `triage-report.json` with a
+priority order; the source report is never modified and no
+finding is ever deleted. `no_direct_use_found` deprioritizes —
+it does **not** clear a finding: transitive and
+framework-mediated use is invisible to an import search, and
+the LLM verdicts are judgments, not proofs. CI exercises the
+deterministic stage against `examples/triage-control`
+(`scripts/assert_triage_control.py`).
+
 ## Profiles
 
 | profile | tools | notes |

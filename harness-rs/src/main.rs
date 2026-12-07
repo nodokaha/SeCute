@@ -64,6 +64,29 @@ enum Command {
         #[arg(long)]
         proposals: Option<PathBuf>,
     },
+    /// Triage a report's SCA findings by reachability
+    /// (docs/plan-triage.md): a deterministic usage search over
+    /// first-party code first, then — with --llm and SECUTE_LLM_*
+    /// configured — an LLM reachability judge with an adversarial
+    /// rebuttal pass. Writes triage-report.json; the source
+    /// report is never modified and no finding is deleted.
+    Triage {
+        /// Target directory the report was scanned from
+        #[arg(long)]
+        target: String,
+        /// report.json from a previous seccheck run
+        #[arg(long)]
+        report: PathBuf,
+        /// Output base directory (a timestamped subdirectory is created)
+        #[arg(long, default_value = "triage-results")]
+        out: String,
+        /// Run the LLM reachability stage for directly used packages
+        #[arg(long)]
+        llm: bool,
+        /// Maximum number of findings the LLM stage judges
+        #[arg(long, default_value_t = 20)]
+        llm_limit: usize,
+    },
 }
 
 fn abspath(p: &str) -> PathBuf {
@@ -91,6 +114,65 @@ fn harness_dir(exe_dir: &Path) -> PathBuf {
         }
     }
     candidates[2].clone()
+}
+
+fn run_triage_cli(
+    target_raw: &str,
+    report_path: &Path,
+    out: &str,
+    llm: bool,
+    llm_limit: usize,
+) -> ! {
+    let target = abspath(target_raw);
+    if !target.is_dir() {
+        eprintln!("target is not a directory: {}", target.display());
+        std::process::exit(1);
+    }
+    let stamp = h::now_stamp();
+    let out_dir = abspath(out).join(&stamp);
+    let _ = std::fs::create_dir_all(&out_dir);
+    let outcome = h::run_triage(&target, report_path, &out_dir, llm, llm_limit);
+    let report = &outcome.report;
+    if report.is_null() {
+        std::process::exit(outcome.exit_code);
+    }
+    println!(
+        "triage report: {}",
+        out_dir.join("triage-report.json").display()
+    );
+    if let Some(entries) = report["entries"].as_array() {
+        for e in entries {
+            let mut line = format!(
+                "  #{} {} {} {} [{}]",
+                e["priority"].as_u64().unwrap_or(0),
+                e["id"].as_str().unwrap_or(""),
+                e["package"].as_str().unwrap_or(""),
+                e["severity"].as_str().unwrap_or(""),
+                e["verdict"].as_str().unwrap_or(""),
+            );
+            if let Some(ev) = e["evidence"].as_array().and_then(|a| a.first()) {
+                line += &format!(
+                    " (e.g. {}:{})",
+                    ev["file"].as_str().unwrap_or(""),
+                    ev["line"].as_u64().unwrap_or(0),
+                );
+            }
+            println!("{line}");
+        }
+    }
+    let s = &report["summary"];
+    println!(
+        "total: {}, llm reachable: {}, used directly: {}, llm uncertain: {}, unjudged: {}, no direct use: {}, llm not reachable: {} (llm stage: {})",
+        s["total"].as_u64().unwrap_or(0),
+        s["llm_reachable"].as_u64().unwrap_or(0),
+        s["used_directly"].as_u64().unwrap_or(0),
+        s["llm_uncertain"].as_u64().unwrap_or(0),
+        s["unjudged"].as_u64().unwrap_or(0),
+        s["no_direct_use_found"].as_u64().unwrap_or(0),
+        s["llm_not_reachable"].as_u64().unwrap_or(0),
+        s["llm"].as_str().unwrap_or(""),
+    );
+    std::process::exit(outcome.exit_code);
 }
 
 fn run_fix_cli(
@@ -231,6 +313,16 @@ fn main() {
     {
         run_fix_cli(target, report, out, proposals.as_deref());
     }
+    if let Command::Triage {
+        target,
+        report,
+        out,
+        llm,
+        llm_limit,
+    } = &cli.command
+    {
+        run_triage_cli(target, report, out, *llm, *llm_limit);
+    }
     if let Command::Run {
         target,
         profile,
@@ -263,6 +355,7 @@ fn main() {
             ..
         } => (target, profile, out, network, timeout),
         Command::Fix { .. } => unreachable!("fix is handled above"),
+        Command::Triage { .. } => unreachable!("triage is handled above"),
     };
 
     if h::profile_tools(&profile).is_empty() {

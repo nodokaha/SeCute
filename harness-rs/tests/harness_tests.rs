@@ -1326,3 +1326,122 @@ fn code_fix_run_end_to_end_marks_unverified_without_scanner() {
     let patch = std::fs::read_to_string(out.join("patch.diff")).unwrap();
     assert!(patch.contains("htmlspecialchars"), "{patch}");
 }
+
+// ---------------------------------------------------------------------------
+// Triage mode: deterministic usage search, verdict combination,
+// and the end-to-end flow (docs/plan-triage.md).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn triage_import_names_cover_renames_and_plain_packages() {
+    assert_eq!(h::import_names_for("PyPI", "PyYAML"), vec!["yaml"]);
+    assert_eq!(h::import_names_for("python", "scikit-learn"), vec!["sklearn"]);
+    assert_eq!(h::import_names_for("PyPI", "Pillow"), vec!["PIL"]);
+    assert_eq!(h::import_names_for("PyPI", "jinja2"), vec!["jinja2"]);
+    assert_eq!(h::import_names_for("npm", "lodash"), vec!["lodash"]);
+    assert!(h::import_names_for("maven", "log4j").is_empty());
+}
+
+#[test]
+fn triage_usage_search_finds_imports_and_skips_vendored_code() {
+    let target = temp_dir("triage-target");
+    std::fs::write(
+        target.join("app.py"),
+        "from jinja2 import Template\nimport os\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(target.join("lib")).unwrap();
+    std::fs::write(target.join("lib/util.py"), "import yaml\n").unwrap();
+    std::fs::create_dir_all(target.join("node_modules/dep")).unwrap();
+    std::fs::write(target.join("node_modules/dep/x.py"), "import jinja2\n").unwrap();
+    std::fs::write(target.join("requirements.txt"), "pyyaml==5.3.1\n").unwrap();
+
+    let (ev, searched) = h::search_package_usage(&target, "PyPI", "jinja2");
+    assert_eq!(searched, 2, "only first-party .py files are searched");
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].file, "app.py");
+    assert_eq!(ev[0].line, 1);
+
+    let (ev, _) = h::search_package_usage(&target, "PyPI", "pyyaml");
+    assert_eq!(ev.len(), 1, "PyYAML is found under its import name yaml");
+    assert_eq!(ev[0].file, "lib/util.py");
+
+    let (ev, _) = h::search_package_usage(&target, "PyPI", "requests");
+    assert!(ev.is_empty());
+
+    std::fs::create_dir_all(target.join("web")).unwrap();
+    std::fs::write(
+        target.join("web/app.ts"),
+        "import merge from 'lodash/merge';\n",
+    )
+    .unwrap();
+    let (ev, _) = h::search_package_usage(&target, "npm", "lodash");
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].file, "web/app.ts");
+}
+
+#[test]
+fn triage_llm_verdict_rebuttal_wins_on_disagreement() {
+    assert_eq!(h::triage_llm_verdict("reachable", None), "llm_reachable");
+    assert_eq!(h::triage_llm_verdict("uncertain", None), "llm_uncertain");
+    assert_eq!(
+        h::triage_llm_verdict("not_reachable", None),
+        "llm_not_reachable"
+    );
+    assert_eq!(
+        h::triage_llm_verdict("not_reachable", Some("not_reachable")),
+        "llm_not_reachable"
+    );
+    assert_eq!(
+        h::triage_llm_verdict("not_reachable", Some("reachable")),
+        "llm_reachable"
+    );
+    assert_eq!(
+        h::triage_llm_verdict("not_reachable", Some("uncertain")),
+        "llm_uncertain"
+    );
+}
+
+#[test]
+fn triage_run_orders_findings_and_leaves_the_report_untouched() {
+    let target = temp_dir("triage-run-target");
+    std::fs::write(target.join("app.py"), "from jinja2 import Template\n").unwrap();
+    let report_path = target.join("report.json");
+    let report_text = json!({"profile": "sbom", "tools": {
+        "grype": {"status": "findings", "findings": [
+            {"id": "CVE-2019-10906", "package": "jinja2", "version": "2.10", "ecosystem": "python", "severity": "high"},
+            {"id": "CVE-2020-1747", "package": "pyyaml", "version": "5.3.1", "ecosystem": "python", "severity": "critical"}
+        ]},
+        "opengrep": {"status": "findings", "findings": [
+            {"rule": "some.rule", "file": "app.py", "line": 1, "severity": "low"}
+        ]}
+    }})
+    .to_string();
+    std::fs::write(&report_path, &report_text).unwrap();
+    let out = temp_dir("triage-run-out");
+    let outcome = h::run_triage(&target, &report_path, &out, false, 20);
+    assert_eq!(outcome.exit_code, 0);
+    let doc = &outcome.report;
+    assert_eq!(doc["kind"], "secute-triage-report");
+    assert_eq!(doc["summary"]["used_directly"], 1);
+    assert_eq!(doc["summary"]["no_direct_use_found"], 1);
+    assert_eq!(doc["summary"]["not_applicable"], 1);
+    assert_eq!(doc["summary"]["llm"], "not_requested");
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["package"], "jinja2", "direct use outranks severity");
+    assert_eq!(entries[0]["verdict"], "used_directly");
+    assert_eq!(entries[0]["evidence"][0]["file"], "app.py");
+    let pyyaml = entries
+        .iter()
+        .find(|e| e["package"] == "pyyaml")
+        .expect("pyyaml entry");
+    assert_eq!(pyyaml["verdict"], "no_direct_use_found");
+    assert_eq!(
+        pyyaml["priority"].as_u64().unwrap(),
+        3,
+        "not_applicable (rank 4) sorts before no_direct_use_found (rank 5)"
+    );
+    assert!(out.join("triage-report.json").exists());
+    let after = std::fs::read_to_string(&report_path).unwrap();
+    assert_eq!(after, report_text, "the source report is never modified");
+}

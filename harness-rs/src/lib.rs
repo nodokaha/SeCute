@@ -5278,3 +5278,583 @@ fn bin_coverage_status(coverage: &Map<String, Value>) -> String {
         .unwrap_or("not_covered")
         .to_string()
 }
+
+// ---------------------------------------------------------------------------
+// Triage mode (design: docs/plan-triage.md).
+//
+// Reachability triage for SCA findings, in the shape of OWASP
+// Xpsd's funnel but with SeCute's split of labor: deterministic
+// stages first (is the vulnerable package used by first-party
+// code at all?), an optional BYO-LLM stage behind them, and
+// verdicts that are priorities, never proofs. The source report
+// is never modified and no finding is ever deleted — triage only
+// orders the work and records why.
+// ---------------------------------------------------------------------------
+
+pub const TRIAGE_REPORT_SCHEMA_VERSION: u64 = 1;
+
+#[derive(Clone, Debug)]
+pub struct UsageSite {
+    pub file: String,
+    pub line: u64,
+    pub text: String,
+}
+
+/// Import/module names a package is actually imported under.
+/// Well-known renames first (PyYAML is `import yaml`, Pillow is
+/// `import PIL`); otherwise the package name itself plus its
+/// normalized form (lowercase, dashes to underscores).
+pub fn import_names_for(ecosystem: &str, package: &str) -> Vec<String> {
+    let eco = ecosystem.to_lowercase();
+    if eco.contains("pypi") || eco == "python" {
+        let renamed: &[(&str, &[&str])] = &[
+            ("pyyaml", &["yaml"]),
+            ("pillow", &["PIL"]),
+            ("scikit-learn", &["sklearn"]),
+            ("beautifulsoup4", &["bs4"]),
+            ("python-dateutil", &["dateutil"]),
+            ("pycryptodome", &["Crypto"]),
+            ("opencv-python", &["cv2"]),
+            ("attrs", &["attr", "attrs"]),
+            ("pyjwt", &["jwt"]),
+            ("python-dotenv", &["dotenv"]),
+        ];
+        let low = package.to_lowercase();
+        for (pkg, names) in renamed {
+            if low == *pkg {
+                return names.iter().map(|s| s.to_string()).collect();
+            }
+        }
+        let mut out = vec![package.to_string()];
+        let norm = low.replace('-', "_");
+        if norm != package {
+            out.push(norm);
+        }
+        return out;
+    }
+    if eco.contains("npm") || eco.contains("node") {
+        return vec![package.to_string()];
+    }
+    Vec::new()
+}
+
+fn triage_skip_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "vendor"
+            | "target"
+            | "dist"
+            | "build"
+            | "__pycache__"
+            | ".tox"
+            | ".mypy_cache"
+    )
+}
+
+fn collect_source_files(dir: &Path, exts: &[&str], out: &mut Vec<std::path::PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !triage_skip_dir(&name) {
+                collect_source_files(&path, exts, out);
+            }
+        } else if path
+            .extension()
+            .map(|e| exts.contains(&e.to_string_lossy().as_ref()))
+            .unwrap_or(false)
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Search first-party source for import evidence of a package.
+/// Returns (evidence sites, files searched). Evidence is capped
+/// at 5 sites; manifests and lockfiles are never evidence (being
+/// listed is not being used), and dependency directories are
+/// skipped entirely.
+pub fn search_package_usage(
+    target: &Path,
+    ecosystem: &str,
+    package: &str,
+) -> (Vec<UsageSite>, usize) {
+    let eco = ecosystem.to_lowercase();
+    let names = import_names_for(ecosystem, package);
+    if names.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let is_python = eco.contains("pypi") || eco == "python";
+    let exts: &[&str] = if is_python {
+        &["py"]
+    } else {
+        &["js", "jsx", "ts", "tsx", "mjs", "cjs"]
+    };
+    let mut files = Vec::new();
+    collect_source_files(target, exts, &mut files);
+    let searched = files.len();
+    let mut evidence = Vec::new();
+    for path in files {
+        if evidence.len() >= 5 {
+            break;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if text.len() > 1_000_000 {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(target)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (i, line) in text.lines().enumerate() {
+            if evidence.len() >= 5 {
+                break;
+            }
+            let hit = if is_python {
+                python_line_imports(line, &names)
+            } else {
+                js_line_imports(line, &names)
+            };
+            if hit {
+                evidence.push(UsageSite {
+                    file: rel.clone(),
+                    line: (i + 1) as u64,
+                    text: line.trim().chars().take(160).collect(),
+                });
+            }
+        }
+    }
+    (evidence, searched)
+}
+
+fn python_line_imports(line: &str, names: &[String]) -> bool {
+    let t = line.trim_start();
+    let rest = if let Some(r) = t.strip_prefix("import ") {
+        r
+    } else if let Some(r) = t.strip_prefix("from ") {
+        r
+    } else {
+        return false;
+    };
+    for part in rest.split(',') {
+        let tok = part
+            .trim()
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .unwrap_or("");
+        let root = tok.split('.').next().unwrap_or("");
+        if names.iter().any(|n| n == root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn js_line_imports(line: &str, names: &[String]) -> bool {
+    if !(line.contains("require(")
+        || line.contains("import ")
+        || line.contains("import(")
+        || line.contains("from ")
+        || line.contains("export "))
+    {
+        return false;
+    }
+    for name in names {
+        for quote in ['\'', '"'] {
+            let needle = format!("{quote}{name}{quote}");
+            let needle_sub = format!("{quote}{name}/");
+            if line.contains(&needle) || line.contains(&needle_sub) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Combine the LLM judge's verdict with the adversarial
+/// rebuttal's. Only a not_reachable first verdict is rebutted
+/// (the conservative direction needs no defense), and when the
+/// rebuttal disagrees, the rebuttal wins — the Xpsd rule.
+pub fn triage_llm_verdict(first: &str, rebuttal: Option<&str>) -> &'static str {
+    match first {
+        "reachable" => "llm_reachable",
+        "uncertain" => "llm_uncertain",
+        "not_reachable" => match rebuttal {
+            Some("reachable") => "llm_reachable",
+            Some("uncertain") => "llm_uncertain",
+            _ => "llm_not_reachable",
+        },
+        _ => "llm_uncertain",
+    }
+}
+
+fn parse_llm_judgment(content: &str) -> Option<(String, String)> {
+    let start = content.find('{')?;
+    let end = content.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&content[start..=end]).ok()?;
+    let verdict = v.get("verdict")?.as_str()?.to_string();
+    if !["reachable", "not_reachable", "uncertain"].contains(&verdict.as_str()) {
+        return None;
+    }
+    let reason = v
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(400)
+        .collect();
+    Some((verdict, reason))
+}
+
+fn evidence_context(target: &Path, sites: &[UsageSite]) -> String {
+    let mut out = String::new();
+    for site in sites.iter().take(3) {
+        let path = target.join(&site.file);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let lines: Vec<&str> = text.lines().collect();
+            let lo = (site.line as usize).saturating_sub(9);
+            let hi = (site.line as usize + 8).min(lines.len());
+            out.push_str(&format!("--- {} around line {}\n", site.file, site.line));
+            for (i, l) in lines.iter().enumerate().take(hi).skip(lo) {
+                out.push_str(&format!("{}: {}\n", i + 1, l));
+            }
+        }
+    }
+    out
+}
+
+fn llm_judge(
+    cfg: &LlmConfig,
+    adversarial: bool,
+    vuln_id: &str,
+    package: &str,
+    version: &str,
+    context: &str,
+) -> Result<(String, String), String> {
+    let stance = if adversarial {
+        "You are the adversarial reviewer. A previous judge concluded the vulnerable code is NOT reachable by attacker input. Try hard to refute that: consider framework auto-wiring, configuration, plugin loading, transitive calls and data flows the first judge may have missed. Only agree if no plausible path exists."
+    } else {
+        "You are a security triage judge."
+    };
+    let prompt = format!(
+        "{stance}\n\nA scanner reported vulnerability {vuln_id} in package {package} (installed version {version}). The package is imported by the code below. Decide whether attacker-controlled input plausibly reaches the package's functionality in this code.\n\n{context}\nReply with exactly one JSON object: {{\"verdict\": \"reachable\" | \"not_reachable\" | \"uncertain\", \"reason\": \"one or two sentences\"}}"
+    );
+    let content = llm_chat_completion(cfg, &prompt)?;
+    parse_llm_judgment(&content)
+        .ok_or_else(|| "the model's reply was not a parseable judgment".to_string())
+}
+
+fn severity_rank(sev: &str) -> u64 {
+    match sev.to_lowercase().as_str() {
+        "critical" => 0,
+        "high" => 1,
+        "medium" => 2,
+        "low" => 3,
+        _ => 4,
+    }
+}
+
+fn verdict_rank(verdict: &str) -> u64 {
+    match verdict {
+        "llm_reachable" => 0,
+        "used_directly" => 1,
+        "llm_uncertain" => 2,
+        "unjudged" => 3,
+        "not_applicable" => 4,
+        "no_direct_use_found" => 5,
+        "llm_not_reachable" => 6,
+        _ => 7,
+    }
+}
+
+/// Run triage over a report's SCA findings. Writes
+/// triage-report.json into out_dir; the source report is only
+/// read. Exit codes: 0 done (triage is advisory), 2 the report
+/// could not be read, 1 the workspace could not be prepared.
+pub fn run_triage(
+    target: &Path,
+    source_report_path: &Path,
+    out_dir: &Path,
+    use_llm: bool,
+    llm_limit: usize,
+) -> FixOutcome {
+    let raw = match std::fs::read_to_string(source_report_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!(
+                "triage: cannot read report {}: {e}",
+                source_report_path.display()
+            );
+            return FixOutcome {
+                report: Value::Null,
+                exit_code: 2,
+            };
+        }
+    };
+    let report: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("triage: report is not valid JSON: {e}");
+            return FixOutcome {
+                report: Value::Null,
+                exit_code: 2,
+            };
+        }
+    };
+    let llm_cfg = if use_llm {
+        llm_config_from_env()
+    } else {
+        None
+    };
+    let llm_state = if !use_llm {
+        "not_requested"
+    } else if llm_cfg.is_some() {
+        "ran"
+    } else {
+        "not_configured"
+    };
+
+    let mut entries: Vec<Value> = Vec::new();
+    let mut llm_budget = llm_limit;
+    if let Some(tools) = report.get("tools").and_then(Value::as_object) {
+        for (tool, tval) in tools {
+            let findings = tval
+                .get("findings")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for f in &findings {
+                let package = fix_str(f, "package");
+                let ecosystem = fix_str(f, "ecosystem");
+                let mut m = Map::new();
+                m.insert("tool".into(), Value::String(tool.clone()));
+                m.insert("id".into(), Value::String(fix_str(f, "id")));
+                m.insert("package".into(), Value::String(package.clone()));
+                m.insert("ecosystem".into(), Value::String(ecosystem.clone()));
+                m.insert("version".into(), Value::String(fix_str(f, "version")));
+                m.insert(
+                    "severity".into(),
+                    Value::String(fix_str(f, "severity")),
+                );
+                if package.is_empty() {
+                    m.insert(
+                        "verdict".into(),
+                        Value::String("not_applicable".into()),
+                    );
+                    m.insert(
+                        "detail".into(),
+                        Value::String(
+                            "not a package finding; triage covers SCA findings"
+                                .into(),
+                        ),
+                    );
+                    m.insert("evidence".into(), Value::Array(Vec::new()));
+                    entries.push(Value::Object(m));
+                    continue;
+                }
+                let names = import_names_for(&ecosystem, &package);
+                if names.is_empty() {
+                    m.insert("verdict".into(), Value::String("unjudged".into()));
+                    m.insert(
+                        "detail".into(),
+                        Value::String(format!(
+                            "ecosystem '{ecosystem}' is not covered by the usage search yet"
+                        )),
+                    );
+                    m.insert("evidence".into(), Value::Array(Vec::new()));
+                    entries.push(Value::Object(m));
+                    continue;
+                }
+                let (evidence, searched) =
+                    search_package_usage(target, &ecosystem, &package);
+                let ev_values: Vec<Value> = evidence
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({"file": s.file, "line": s.line, "text": s.text})
+                    })
+                    .collect();
+                if evidence.is_empty() {
+                    m.insert(
+                        "verdict".into(),
+                        Value::String("no_direct_use_found".into()),
+                    );
+                    m.insert(
+                        "detail".into(),
+                        Value::String(format!(
+                            "no import of {package} found in {searched} first-party source files; this deprioritizes, it does not clear the finding (transitive and framework-mediated use is not visible to this search)"
+                        )),
+                    );
+                } else {
+                    m.insert(
+                        "verdict".into(),
+                        Value::String("used_directly".into()),
+                    );
+                    m.insert(
+                        "detail".into(),
+                        Value::String(format!(
+                            "imported by first-party code ({} of {searched} source files searched shown)",
+                            evidence.len()
+                        )),
+                    );
+                    // Optional LLM reachability stage.
+                    if let (true, Some(cfg)) = (use_llm, &llm_cfg) {
+                        if llm_budget > 0 {
+                            llm_budget -= 1;
+                            let context = evidence_context(target, &evidence);
+                            match llm_judge(
+                                cfg,
+                                false,
+                                &fix_str(f, "id"),
+                                &package,
+                                &fix_str(f, "version"),
+                                &context,
+                            ) {
+                                Ok((first, reason)) => {
+                                    let mut final_verdict =
+                                        triage_llm_verdict(&first, None);
+                                    let mut reasons =
+                                        format!("judge: {reason}");
+                                    if first == "not_reachable" {
+                                        match llm_judge(
+                                            cfg, true, &fix_str(f, "id"),
+                                            &package,
+                                            &fix_str(f, "version"),
+                                            &context,
+                                        ) {
+                                            Ok((reb, rreason)) => {
+                                                final_verdict =
+                                                    triage_llm_verdict(
+                                                        &first,
+                                                        Some(&reb),
+                                                    );
+                                                reasons.push_str(&format!(
+                                                    " | adversarial: {rreason}"
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                reasons.push_str(&format!(
+                                                    " | adversarial pass failed: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    m.insert(
+                                        "verdict".into(),
+                                        Value::String(final_verdict.into()),
+                                    );
+                                    m.insert(
+                                        "llm_reason".into(),
+                                        Value::String(reasons),
+                                    );
+                                }
+                                Err(e) => {
+                                    m.insert(
+                                        "llm_error".into(),
+                                        Value::String(e),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                m.insert("evidence".into(), Value::Array(ev_values));
+                entries.push(Value::Object(m));
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        let rank = |e: &Value| {
+            (
+                verdict_rank(e.get("verdict").and_then(Value::as_str).unwrap_or("")),
+                severity_rank(e.get("severity").and_then(Value::as_str).unwrap_or("")),
+            )
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            a.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+    for (i, e) in entries.iter_mut().enumerate() {
+        if let Some(o) = e.as_object_mut() {
+            o.insert("priority".into(), Value::from((i + 1) as u64));
+        }
+    }
+
+    let mut summary = Map::new();
+    summary.insert("total".into(), Value::from(entries.len() as u64));
+    for v in [
+        "llm_reachable",
+        "used_directly",
+        "llm_uncertain",
+        "unjudged",
+        "not_applicable",
+        "no_direct_use_found",
+        "llm_not_reachable",
+    ] {
+        let n = entries
+            .iter()
+            .filter(|e| e.get("verdict").and_then(Value::as_str) == Some(v))
+            .count();
+        summary.insert(v.into(), Value::from(n as u64));
+    }
+    summary.insert("llm".into(), Value::String(llm_state.into()));
+
+    let mut src = Map::new();
+    src.insert(
+        "report".into(),
+        Value::String(source_report_path.to_string_lossy().into_owned()),
+    );
+    src.insert(
+        "sha256".into(),
+        Value::String(sha256_file(source_report_path)),
+    );
+    let mut doc = Map::new();
+    doc.insert(
+        "schema_version".into(),
+        Value::from(TRIAGE_REPORT_SCHEMA_VERSION),
+    );
+    doc.insert("kind".into(), Value::String("secute-triage-report".into()));
+    doc.insert("created_at".into(), Value::String(now_iso_seconds()));
+    doc.insert(
+        "target".into(),
+        Value::String(target.to_string_lossy().into_owned()),
+    );
+    doc.insert("source".into(), Value::Object(src));
+    doc.insert("summary".into(), Value::Object(summary));
+    doc.insert("entries".into(), Value::Array(entries));
+    let doc = Value::Object(doc);
+    let _ = std::fs::create_dir_all(out_dir);
+    if std::fs::write(
+        out_dir.join("triage-report.json"),
+        serde_json::to_string_pretty(&doc).unwrap_or_default(),
+    )
+    .is_err()
+    {
+        return FixOutcome {
+            report: doc,
+            exit_code: 1,
+        };
+    }
+    FixOutcome {
+        report: doc,
+        exit_code: 0,
+    }
+}

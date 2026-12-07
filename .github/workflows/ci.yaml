@@ -79,6 +79,18 @@ jobs:
         run: python3 scripts/assert_code_fix_control.py
              code-fix-results/*/fix-report.json
              code-fix-results/*/patch.diff
+      - name: Scan the triage-control sample (sbom profile)
+        run: ./harness-rs/target/release/seccheck run
+             --target examples/triage-control
+             --profile sbom --out triage-scan
+      - name: Triage the sample's findings
+        run: ./harness-rs/target/release/seccheck triage
+             --target examples/triage-control
+             --report triage-scan/*/report.json
+             --out triage-results
+      - name: Assert the triage split matches the sample
+        run: python3 scripts/assert_triage_control.py
+             triage-results/*/triage-report.json
       - name: Build the rev engine image
         run: docker build -f harness/Dockerfile.rev
              -t secute-rev harness
