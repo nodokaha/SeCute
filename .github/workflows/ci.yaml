@@ -79,3 +79,34 @@ jobs:
         run: python3 scripts/assert_code_fix_control.py
              code-fix-results/*/fix-report.json
              code-fix-results/*/patch.diff
+      - name: Build the rev engine image
+        run: docker build -f harness/Dockerfile.rev
+             -t secute-rev harness
+      - name: Compile the bin-control fixture
+        run: cc -O0 -g -fno-stack-protector -no-pie
+             -o /tmp/bin-control examples/bin-control/bin_control.c
+      - name: Run the rev engine on the bin-control fixture
+        run: ./harness-rs/target/release/seccheck run
+             --profile bin --target /tmp/bin-control
+             --out bin-engine-results
+      - name: Assert the engine bundle contains the planted patterns
+        run: python3 scripts/assert_bin_bundle.py
+             bin-engine-results/*/bundle.json
+      - name: Run the bin control with canned good analyses
+        run: ./harness-rs/target/release/seccheck run
+             --profile bin --target /tmp/bin-control
+             --bundle examples/bin-control/bundle.json
+             --analyses examples/bin-control/analyses-good
+             --out bin-good-results
+      - name: Assert the good analyses are cited
+        run: python3 scripts/assert_bin_control.py
+             bin-good-results/*/report.json good
+      - name: Run the bin control with the canned bad analysis
+        run: ./harness-rs/target/release/seccheck run
+             --profile bin --target /tmp/bin-control
+             --bundle examples/bin-control/bundle.json
+             --analyses examples/bin-control/analyses-bad
+             --out bin-bad-results
+      - name: Assert the bad citation is drifted
+        run: python3 scripts/assert_bin_control.py
+             bin-bad-results/*/report.json bad

@@ -91,7 +91,82 @@ check. CI exercises this deterministically against
 | `sast` | opengrep | Static analysis of the target's own code (Semgrep-compatible rules). The rule set is baked into the scanner image, pinned to a commit of the opengrep-rules repository, and scans run fully offline; the rules commit is recorded in the report's provenance (`opengrep_rules`). Findings carry the rule ID, a severity mapped from the rule (ERROR→high, WARNING→medium, INFO→low), the file/line, and the rule's CWE when provided. SAST is noisy by nature: a finding means "this pattern deserves a look", not "this is exploitable". If Opengrep reports engine/rule errors and produces no findings, the check is marked `error`, never `passed`. Note the generic rules also match some secrets, so a sast run can overlap with gitleaks findings. The image also carries SeCute's own supplemental rules (`harness/rules/secute.yaml`, the `secute` config; SHA256 in provenance as `secute_rules`) covering PHP reflected-XSS and open-redirect shapes the upstream set under-detects — validated against DVWA in `docs/field-test-2026-12-02.md` |
 | `iac` | trivy (config) | Misconfiguration scan of IaC and config files (Terraform, Dockerfile, Kubernetes manifests, CloudFormation, ...). Trivy's checks bundle is pre-downloaded into the scanner image's cache, so scans run with `--network none`; the bundle digest is recorded in the report's provenance (`trivy_checks`). Findings carry the check ID (e.g. `AVD-AWS-0107`), severity, file/line and the suggested resolution. The report's `artifacts` count for this check is the number of config targets Trivy examined — 0 means the target held no config files at all, which is not the same as "scanned and clean" |
 | `full` | all of the above except `ci` | Everything at once: the union of `repo`, `sbom`, `sast` and `iac`. Checks whose subject matter is absent from the target report `not_applicable` with a reason instead of a silent pass (see Statuses) |
+| `bin` | ghidra (headless) + an AI reader (optional) | A single binary file instead of a directory; see "Binary analysis" below. The target is never executed |
 | `image` | trivy | planned |
+
+## Binary analysis (the `bin` profile)
+
+```bash
+cargo build --release --manifest-path harness-rs/Cargo.toml
+
+# one-time: build the deterministic engine image (Ghidra 12.1.4,
+# pinned by version and SHA256 like every other tool)
+docker build -f harness/Dockerfile.rev -t secute-rev harness
+
+# analyze a single binary (ELF x86-64 in v1); the target is only
+# ever read — never executed, never modified
+./harness-rs/target/release/seccheck run --profile bin \
+    --target /path/to/binary --out results/
+```
+
+How it works, in the same shape as the code-fix flow (a
+deterministic engine, a finite queue, a replaceable proposer, a
+deterministic verifier):
+
+- **Engine.** Ghidra headless (in the `secute-rev` image, run
+  with the same isolation as the scanner: `--network none`,
+  read-only target mount, all capabilities dropped) exports an
+  *analysis bundle*: every function with its address, name,
+  decompiled C, call targets, referenced strings and imports.
+  The bundle is the ground truth everything else is checked
+  against. `--bundle <file>` supplies a pre-generated bundle and
+  skips the engine entirely; a bundle that carries a `sha256`
+  for a different binary is rejected.
+- **Selector.** Functions are ranked deterministically —
+  dangerous imports (strcpy, gets, system, ...), input-taking
+  imports, suspicious referenced strings, entry points — and cut
+  to a finite queue (default 50, `--queue-limit`). Functions
+  outside the queue are recorded as `not_covered`, never silently
+  dropped.
+- **Reader.** The AI step is replaceable: canned records from
+  `--analyses <dir>` (an `analyses.json` of records with
+  `address` / `suggested_name` / `summary` / `claims[]`), or an
+  LLM behind `SECUTE_LLM_BASE_URL` / `SECUTE_LLM_MODEL` /
+  `SECUTE_LLM_API_KEY` (any OpenAI-compatible endpoint, including
+  a local one — the same variables the code-fix design uses).
+  With neither configured, queued functions are recorded as
+  `not_configured` instead of being silently skipped.
+- **Citation verification.** Every claim must cite evidence — an
+  address, a referenced string, or a call — and the harness
+  checks each citation against the bundle mechanically. The
+  per-function status is one of:
+
+  | status | meaning |
+  |---|---|
+  | `cited` | every claim's evidence exists in the bundle and matches |
+  | `citation_drifted` | some evidence does not exist in the bundle, or does not match |
+  | `uncited` | the record has no claims, or a claim without evidence |
+  | `analysis_invalid` | the record breaks the contract schema |
+  | `no_analysis` | a reader was configured but produced no record for this function |
+  | `not_configured` | no AI source was configured at all |
+
+  A suspicion stays a suspicion: `cited` means the *citations*
+  check out, not that the claim is true, and no status in this
+  profile claims a vulnerability is real. Strings and
+  decompilation from the target are untrusted input — the LLM
+  prompt fences them as data, and the citation check is what
+  keeps a steered answer from becoming a finding.
+
+The report gains a `binary_analysis` section (engine, queue, AI
+source, per-function verdicts) and `coverage.binary`. The run is
+`complete` only when every function was queued and cited;
+anything less is `partial`, and no bundle at all is `failed`.
+CI exercises both layers against `examples/bin-control` (a
+fixture with a planted `strcpy`, a hardcoded credential string
+and a checksum routine): the engine bundle is asserted by
+`scripts/assert_bin_bundle.py`, the canned analyses by
+`scripts/assert_bin_control.py`. The design note is
+`docs/plan-binary-analysis.md`.
 
 ## Traffic audit (the `traffic-audit-rs/` crate)
 
@@ -239,6 +314,12 @@ in the target gets no entry. A run whose coverage contains any
 longer look silently green. The design note is
 `docs/plan-coverage-expansion.md`; `examples/manifest-control/`
 is the fixture that pins the fallback's behavior.
+
+The `bin` profile reports `coverage.binary` instead of ecosystem
+entries: `scanned` only when the selector queue covered every
+function in the bundle and every queued function came back
+`cited`; `partial` otherwise (with the unqueued addresses in
+`unresolved`); `not_covered` when no bundle could be produced.
 
 ## Provenance
 

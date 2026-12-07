@@ -16,7 +16,8 @@ struct Cli {
 enum Command {
     /// Scan a target directory and write a normalized report.json
     Run {
-        /// Target directory to scan
+        /// Target directory to scan (a single binary file with
+        /// --profile bin)
         #[arg(long)]
         target: String,
         /// Scan profile
@@ -31,6 +32,17 @@ enum Command {
         /// Container timeout in seconds
         #[arg(long, default_value_t = 900)]
         timeout: u64,
+        /// bin profile: pre-generated analysis bundle JSON; skips
+        /// the rev engine entirely
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// bin profile: directory holding analyses.json (canned AI
+        /// records) to verify instead of calling an LLM
+        #[arg(long)]
+        analyses: Option<PathBuf>,
+        /// bin profile: selector queue limit
+        #[arg(long, default_value_t = 50)]
+        queue_limit: usize,
     },
     /// Apply fixes from a previous report to a copy of the target.
     /// Default mode: dependency version bumps (Phase 1). With
@@ -162,6 +174,52 @@ fn run_fix_cli(
     std::process::exit(outcome.exit_code);
 }
 
+fn run_bin_cli(
+    target_raw: &str,
+    out: &str,
+    timeout: u64,
+    bundle: Option<&Path>,
+    analyses: Option<&Path>,
+    queue_limit: usize,
+) -> ! {
+    let target = abspath(target_raw);
+    if !target.is_file() {
+        eprintln!("target is not a file: {}", target.display());
+        std::process::exit(1);
+    }
+    let stamp = h::now_stamp();
+    let out_dir = abspath(out).join(&stamp);
+    let _ = std::fs::create_dir_all(&out_dir);
+    let opts = h::BinOptions {
+        bundle: bundle.map(|p| p.to_path_buf()),
+        analyses: analyses.map(|p| p.to_path_buf()),
+        queue_limit,
+        timeout,
+    };
+    let llm = h::llm_config_from_env();
+    let outcome = h::run_bin(&target, &out_dir, &opts, llm.as_ref());
+    let report = &outcome.report;
+    println!("report: {}", out_dir.join("report.json").display());
+    println!("status: {}", report["status"].as_str().unwrap_or(""));
+    let s = &report["binary_analysis"]["summary"];
+    println!(
+        "binary analysis: cited: {}, citation drifted: {}, uncited: {}, analysis invalid: {}, no analysis: {}, not configured: {}, not covered: {}",
+        s["cited"].as_u64().unwrap_or(0),
+        s["citation_drifted"].as_u64().unwrap_or(0),
+        s["uncited"].as_u64().unwrap_or(0),
+        s["analysis_invalid"].as_u64().unwrap_or(0),
+        s["no_analysis"].as_u64().unwrap_or(0),
+        s["not_configured"].as_u64().unwrap_or(0),
+        s["not_covered"].as_u64().unwrap_or(0),
+    );
+    if let Some(detail) = report["binary_analysis"]["engine"]["detail"].as_str() {
+        if !detail.is_empty() {
+            println!("engine: {detail}");
+        }
+    }
+    std::process::exit(outcome.exit_code);
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Command::Fix {
@@ -173,6 +231,28 @@ fn main() {
     {
         run_fix_cli(target, report, out, proposals.as_deref());
     }
+    if let Command::Run {
+        target,
+        profile,
+        out,
+        timeout,
+        bundle,
+        analyses,
+        queue_limit,
+        ..
+    } = &cli.command
+    {
+        if profile == "bin" {
+            run_bin_cli(
+                target,
+                out,
+                *timeout,
+                bundle.as_deref(),
+                analyses.as_deref(),
+                *queue_limit,
+            );
+        }
+    }
     let (target_raw, profile, out, network, timeout) = match cli.command {
         Command::Run {
             target,
@@ -180,6 +260,7 @@ fn main() {
             out,
             network,
             timeout,
+            ..
         } => (target, profile, out, network, timeout),
         Command::Fix { .. } => unreachable!("fix is handled above"),
     };

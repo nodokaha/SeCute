@@ -60,6 +60,7 @@ docker build -f harness/Dockerfile.scanner -t secute-scanner harness
 | `sast` | opengrep | 自コードの静的解析（Semgrep 互換ルール）。ルールは版固定でイメージに同梱し、完全オフラインで実行 |
 | `iac` | trivy（config スキャン） | Terraform や Dockerfile などの構成ファイルの設定ミス。チェック集はイメージに同梱し、完全オフラインで実行 |
 | `ci` | zizmor | GitHub Actions ワークフローの監査（アクションの版固定、権限、テンプレートインジェクション等）。完全オフラインで実行 |
+| `bin` | Ghidra（ヘッドレス）＋AI読み（任意） | 対象はバイナリ単体（ELF x86-64）。決定的な解析バンドルを作り、AI の読みは引用がバンドルと一致したときだけ `cited` になる。対象は実行しない |
 
 結果の読み方・安全特性の詳細は [harness/README.md](harness/README.md) を参照。
 
@@ -147,7 +148,7 @@ CI（GitHub Actions）は push のたびに、テスト一式に加えてスキ�
 
 ## 現在の状態と今後の予定
 
-- Harness：`repo` / `sbom` / `sast` / `iac` プロファイル、チェック別ステータス、検査証跡まで実装済み
+- Harness：`repo` / `sbom` / `sast` / `iac` / `ci` / `bin` プロファイル、チェック別ステータス、検査証跡まで実装済み（`bin` は Ghidra の決定的な解析＋引用検証つき AI 読みで、対象バイナリは実行しない）
 - Traffic audit：単体ツールとして実装済み（Harness 本体への統合は今後）
 - Tracker：取り込み・照合・ダッシュボードまで実装済み（任意コンポーネントとして分離）
 - Newsroom：収集→LLM 起草→承認→静的サイト生成まで実装済み（投稿は承認済みキューの先を別途接続する設計。`newsroom/README.md` 参照）
