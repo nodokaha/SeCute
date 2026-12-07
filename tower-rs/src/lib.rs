@@ -356,6 +356,125 @@ pub fn add_findings(base: &Path, new_findings: &[Finding]) -> usize {
     added
 }
 
+// ---------------------------------------------------------------- challenge sessions
+// Black-box work (CTF challenges, authorized manual testing) is
+// recorded as sessions, not findings: a finding is something a
+// scanner detected, a session is work performed under an
+// engagement. Starting a session passes the same engagement gate
+// as run/check-web. The finish vocabulary is deliberate — `solved`
+// may only be claimed with verifiable evidence (e.g. the captured
+// flag); anything less stays `partial` or `blocked`.
+
+pub const SESSION_FINISH_STATES: [&str; 4] = ["solved", "partial", "blocked", "abandoned"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub asset: String,
+    pub technique: String,
+    pub engagement: String,
+    pub status: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub summary: String,
+    pub evidence: String,
+}
+
+pub fn cmd_session_start(base: &Path, asset_id: &str, technique: &str) -> i32 {
+    if get_asset(base, asset_id).is_none() {
+        eprintln!("unknown asset: {asset_id} (register it first)");
+        return 1;
+    }
+    let eng = match require_engagement(base, asset_id, technique) {
+        Some(e) => e,
+        None => return 2,
+    };
+    let path = store(base, "sessions.json");
+    let mut sessions = load_list(&path);
+    let session = Session {
+        id: format!("ses-{:03}", sessions.len() + 1),
+        asset: asset_id.into(),
+        technique: technique.into(),
+        engagement: eng.id.clone(),
+        status: "in_progress".into(),
+        started_at: now_iso(),
+        finished_at: String::new(),
+        summary: String::new(),
+        evidence: String::new(),
+    };
+    let id = session.id.clone();
+    sessions.push(serde_json::to_value(&session).unwrap());
+    let _ = save_json(&path, &Value::Array(sessions));
+    println!("session {id} started for {asset_id} [{technique}] under {}", eng.id);
+    0
+}
+
+pub fn cmd_session_finish(
+    base: &Path,
+    session_id: &str,
+    status: &str,
+    summary: &str,
+    evidence: &str,
+) -> i32 {
+    if !SESSION_FINISH_STATES.contains(&status) {
+        eprintln!(
+            "invalid session status: {status} (one of {})",
+            SESSION_FINISH_STATES.join(", ")
+        );
+        return 2;
+    }
+    if status == "solved" && evidence.trim().is_empty() {
+        eprintln!(
+            "refused: status solved requires --evidence (the verifiable proof, e.g. the captured flag)"
+        );
+        return 2;
+    }
+    let path = store(base, "sessions.json");
+    let mut sessions = load_list(&path);
+    let idx = sessions
+        .iter()
+        .position(|s| s.get("id").and_then(Value::as_str) == Some(session_id));
+    let idx = match idx {
+        Some(i) => i,
+        None => {
+            eprintln!("unknown session: {session_id}");
+            return 1;
+        }
+    };
+    if sessions[idx]
+        .get("finished_at")
+        .and_then(Value::as_str)
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+    {
+        eprintln!("session {session_id} is already finished");
+        return 1;
+    }
+    if let Some(obj) = sessions[idx].as_object_mut() {
+        obj.insert("status".into(), Value::String(status.into()));
+        obj.insert("summary".into(), Value::String(summary.into()));
+        obj.insert("evidence".into(), Value::String(evidence.into()));
+        obj.insert("finished_at".into(), Value::String(now_iso()));
+    }
+    let _ = save_json(&path, &Value::Array(sessions));
+    println!("session {session_id} finished: {status}");
+    0
+}
+
+pub fn cmd_session_list(base: &Path) -> i32 {
+    for s in load_list(&store(base, "sessions.json")) {
+        let get = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("");
+        println!(
+            "{}\t{}\t{}\t[{}]",
+            get("id"),
+            get("status"),
+            get("asset"),
+            get("technique")
+        );
+    }
+    0
+}
+
 // ---------------------------------------------------------------- minimal URL + HTTP
 // The Python version uses urllib (which follows redirects) and the
 // stdlib ssl module. This port uses raw TCP for http:// and the

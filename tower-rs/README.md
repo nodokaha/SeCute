@@ -10,6 +10,14 @@ the tree.
 - Same CLI: `--base` plus `asset add|list`, `engage add`,
   `check-web`, `run`, `import-report`, `report`, with the same
   messages and exit codes (0 ok / 1 error / 2 engagement refusal).
+- Rust-era addition: `session start|finish|list` records black-box
+  challenge work (CTF sessions etc.) in `sessions.json`. Starting a
+  session passes the same engagement gate (suggested technique
+  tags: `bb-observe`, `bb-probe`, `bb-exploit`, `bb-rev-static`,
+  `bb-rev-dynamic`); finishing as `solved` requires `--evidence`
+  (the verifiable proof, e.g. the captured flag). Sessions are
+  kept separate from scanner findings on purpose. See
+  `docs/plan-blackbox.md`.
 - Same state files: `assets.json`, `engagements.json`,
   `findings.json`, `posture.json` are byte-compatible with the
   Python version (modulo timestamps), so both implementations can

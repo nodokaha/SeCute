@@ -99,6 +99,56 @@ fn check_web_observes_posture() {
 }
 
 #[test]
+fn session_start_refused_without_engagement() {
+    let base = temp_base("ses-refused");
+    seed(&base, json!([]));
+    let rc = tower::cmd_session_start(&base, "web1", "blackbox");
+    assert_eq!(rc, 2);
+    assert!(!base.join("sessions.json").exists());
+}
+
+#[test]
+fn session_lifecycle_requires_evidence_for_solved() {
+    let base = temp_base("ses-life");
+    seed(&base, json!([eng()]));
+    assert_eq!(tower::cmd_session_start(&base, "web1", "blackbox"), 0);
+    let sessions = tower::load_list(&base.join("sessions.json"));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["status"], "in_progress");
+    assert_eq!(sessions[0]["engagement"], "eng-001");
+    // solved without evidence is refused and the session stays open
+    assert_eq!(
+        tower::cmd_session_finish(&base, "ses-001", "solved", "did it", ""),
+        2
+    );
+    let sessions = tower::load_list(&base.join("sessions.json"));
+    assert_eq!(sessions[0]["status"], "in_progress");
+    // solved with evidence closes the session
+    assert_eq!(
+        tower::cmd_session_finish(&base, "ses-001", "solved", "did it", "flag{test}"),
+        0
+    );
+    let sessions = tower::load_list(&base.join("sessions.json"));
+    assert_eq!(sessions[0]["status"], "solved");
+    assert_eq!(sessions[0]["evidence"], "flag{test}");
+    assert!(!sessions[0]["finished_at"].as_str().unwrap().is_empty());
+    // a finished session cannot be finished again
+    assert_eq!(
+        tower::cmd_session_finish(&base, "ses-001", "partial", "", ""),
+        1
+    );
+}
+
+#[test]
+fn session_finish_rejects_unknown_status_and_session() {
+    let base = temp_base("ses-invalid");
+    seed(&base, json!([eng()]));
+    assert_eq!(tower::cmd_session_start(&base, "web1", "blackbox"), 0);
+    assert_eq!(tower::cmd_session_finish(&base, "ses-001", "done", "", ""), 2);
+    assert_eq!(tower::cmd_session_finish(&base, "ses-999", "partial", "", ""), 1);
+}
+
+#[test]
 fn import_report_normalizes_harness_findings() {
     let base = temp_base("import");
     seed(&base, json!([]));
