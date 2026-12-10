@@ -16,7 +16,7 @@
 
 - **隔離実行**：使い捨てコンテナ、対象は読み取り専用マウント、ネットワークは既定で遮断、本番の資格情報は渡さない
 - **統一レポート**：チェックごとに結果を正規化した `report.json`（schema_version 2）。ツール版数・対象の commit・生出力の SHA256 などの検査証跡（provenance）付き
-- **失敗を成功と偽らない**：各チェックは `passed` / `findings` / `error` / `timeout` / `invalid` のいずれかを返し、全体も `complete` / `partial` / `failed` で表す。「ツールが落ちて何も見つからなかった」と「調べて何もなかった」を区別する
+- **失敗を成功と偽らない**：Harness の各チェックは `passed` / `findings` / `not_applicable` / `error` / `timeout` / `invalid` のいずれかを返し、全体も `complete` / `partial` / `failed` で表す。`not_applicable` は対象なしを意味し、検査して問題がなかったことを意味しない。`passed` も検査できた範囲で問題未検出という意味であり、coverage と全体状態を併せて確認する。
 - **陽性対照つき**：検出されるはずのものを仕込んだサンプル対象（`examples/positive-control/`）を同梱し、「ちゃんと検出できる」ことを先に確かめられる
 
 ## 前提条件
