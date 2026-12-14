@@ -152,6 +152,16 @@ fn redacts_secret_looking_values() {
         (format!("Authorization: Bearer {bearer}"), bearer.clone()),
         (format!("token {gh} end"), gh[..14].to_string()),
         (format!("key {akia} here"), akia.clone()),
+        (
+            format!("curl https://user:{pw}@example.invalid/x"),
+            pw.clone(),
+        ),
+        (
+            "Authorization: Basic dXNlcjpTWU5USEJBU0lD".to_string(),
+            "dXNlcjpTWU5USEJBU0lD".to_string(),
+        ),
+        (format!("tool --password {pw} --verbose"), pw.clone()),
+        (format!("tool --api-key {sk}"), sk.clone()),
     ];
     for (input, secret) in cases {
         let out = history::redact(&input);
@@ -159,7 +169,7 @@ fn redacts_secret_looking_values() {
         assert!(out.contains("[redacted sha256:"), "no marker: {out}");
     }
     // Ordinary text, paths and our own session ids stay readable.
-    let plain = "scanned examples/positive-control session 0123456789abcdef0123456789abcdef ok";
+    let plain = "scanned examples/positive-control session 0123456789abcdef0123456789abcdef ok https://example.invalid/a?b=c";
     assert_eq!(history::redact(plain), plain);
     let key_block = "-----BEGIN PRIVATE KEY-----\nMIIBsecretmaterial\n-----END PRIVATE KEY-----";
     assert!(!history::redact(key_block).contains("secretmaterial"));

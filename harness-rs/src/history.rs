@@ -546,6 +546,27 @@ pub fn redact(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // URL userinfo: scheme://user:password@host. The password
+        // sits between the first ':' after "://" and the '@'.
+        if text[i..].starts_with("://") {
+            let rest = &text[i + 3..];
+            let authority_end = rest
+                .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            if let Some(at) = authority.rfind('@') {
+                if let Some(colon) = authority[..at].find(':') {
+                    let pw_start = i + 3 + colon + 1;
+                    let pw_end = i + 3 + at;
+                    if pw_end > pw_start {
+                        out.push_str(&text[i..pw_start]);
+                        out.push_str(&redacted_marker(&text[pw_start..pw_end]));
+                        i = pw_end;
+                        continue;
+                    }
+                }
+            }
+        }
         // Private-key block: swallow through the END marker.
         if text[i..].starts_with("-----BEGIN") && text[i..].contains("PRIVATE KEY-----") {
             let end = text[i..]
@@ -556,11 +577,14 @@ pub fn redact(text: &str) -> String {
             i = end;
             continue;
         }
-        // Bearer token.
-        if (text[i..].starts_with("Bearer ") || text[i..].starts_with("bearer "))
+        // Bearer / Basic credentials.
+        if (text[i..].starts_with("Bearer ")
+            || text[i..].starts_with("bearer ")
+            || text[i..].starts_with("Basic ")
+            || text[i..].starts_with("basic "))
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
         {
-            let start = i + 7;
+            let start = i + text[i..].find(' ').unwrap() + 1;
             let mut end = start;
             while end < bytes.len() && is_token_byte(bytes[end]) {
                 end += 1;
@@ -585,8 +609,18 @@ pub fn redact(text: &str) -> String {
             while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                 j += 1;
             }
-            if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') && is_secret_key(key) {
-                let mut vstart = j + 1;
+            // key=value / key: value, plus the CLI flag form
+            // --password value (space-separated, no '=').
+            let flag_form = i >= 2 && &text[i - 2..i] == "--" && j > kend;
+            if j < bytes.len()
+                && ((bytes[j] == b'=' || bytes[j] == b':') || flag_form)
+                && is_secret_key(key)
+            {
+                let mut vstart = if flag_form && bytes[j] != b'=' && bytes[j] != b':' {
+                    j
+                } else {
+                    j + 1
+                };
                 while vstart < bytes.len() && (bytes[vstart] == b' ' || bytes[vstart] == b'\t') {
                     vstart += 1;
                 }
@@ -616,7 +650,9 @@ pub fn redact(text: &str) -> String {
                 }
                 if vend > vstart {
                     let word = &text[vstart..vend];
-                    if word.eq_ignore_ascii_case("bearer") {
+                    if word.eq_ignore_ascii_case("bearer")
+                        || word.eq_ignore_ascii_case("basic")
+                    {
                         let mut tstart = vend;
                         while tstart < bytes.len() && bytes[tstart] == b' ' {
                             tstart += 1;
