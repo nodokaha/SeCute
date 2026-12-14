@@ -49,6 +49,15 @@ A missing record is not proof an execution did not happen
 (recording can be disabled with `--no-history`). Finding bodies
 are not stored; read the referenced report.json for details.
 
+Agent sessions land in the same store (`command=agent`): Codex
+via `seccheck history hooks codex`, other harnesses via
+`seccheck history ingest` (one JSON event on stdin). Before
+proposing a fix, check `history actions --status error` for the
+same failure in earlier sessions — yours or another agent's —
+and say what was already tried. Prompt bodies are stored as
+length+hash and secret-looking values are redacted by default;
+do not pass `--record-raw` unless the operator asked for it.
+
 ## Drafting a report
 
 - Use `templates/report.md`. Fill it from the tracker item fields

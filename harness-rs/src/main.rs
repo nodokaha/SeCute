@@ -133,6 +133,23 @@ enum HistoryCmd {
     },
     /// Check store integrity, permissions and gitignore state
     Doctor,
+    /// Record one agent event from stdin (JSON). Generic format:
+    /// {session_id, agent?, kind, tool?, status?, detail?, prompt?}.
+    /// Prompt bodies are stored as length+hash and secret-looking
+    /// values are redacted, unless --record-raw is given.
+    Ingest {
+        /// Payload format: generic or codex (hook payload)
+        #[arg(long, default_value = "generic")]
+        format: String,
+        /// Store prompt bodies and tool text unredacted (opt-in)
+        #[arg(long)]
+        record_raw: bool,
+    },
+    /// Generate agent hook configuration feeding `history ingest`
+    Hooks {
+        /// Agent to configure (codex)
+        agent: String,
+    },
     /// Delete recorded sessions by id prefix or start date
     Purge {
         /// Delete sessions started before this ISO date/datetime
@@ -246,6 +263,38 @@ fn run_history_cli(project_raw: &str, cmd: &HistoryCmd) -> ! {
                 for line in h::history::doctor(&project)? {
                     println!("{line}");
                 }
+            }
+            HistoryCmd::Ingest { format, record_raw } => {
+                use std::io::Read;
+                let mut text = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut text)
+                    .map_err(|e| format!("cannot read stdin: {e}"))?;
+                let payload: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("ingest payload is not valid JSON: {e}"))?;
+                let event = match format.as_str() {
+                    "generic" => h::history::normalize_generic(&payload, *record_raw)?,
+                    "codex" => h::history::normalize_codex(&payload, *record_raw)?,
+                    other => return Err(format!("unknown ingest format: {other}")),
+                };
+                let id = h::history::ingest(&project, &event)?;
+                println!("history: session {id}");
+            }
+            HistoryCmd::Hooks { agent } => {
+                if agent != "codex" {
+                    return Err(format!("unsupported agent: {agent} (supported: codex)"));
+                }
+                let binary = std::env::current_exe()
+                    .map_err(|e| format!("cannot locate seccheck binary: {e}"))?;
+                let project = project.canonicalize().unwrap_or(project);
+                let path = h::history::hooks_codex(&project, &binary)?;
+                println!("codex hooks: {}", path.display());
+                println!(
+                    "note: the hook command embeds this machine's absolute \
+                     paths; recording starts only after Codex trusts the \
+                     hooks (/hooks), and configuration alone is not proof \
+                     of recording (see `history doctor`)"
+                );
             }
             HistoryCmd::Purge { before, session } => {
                 if before.is_none() && session.is_none() {

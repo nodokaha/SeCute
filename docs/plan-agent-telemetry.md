@@ -120,6 +120,10 @@ bundled SQLite の追加はビルド時間とバイナリサイズの
 2. **Phase 2（エージェント取り込み）**：汎用 ingest と
    Codex hook 生成、skills/secute への手順追加。
    秘密の置き換えと opt-in の境界をテストで固定する。
+   （試作実装済み：`history ingest [--format generic|codex]
+   [--record-raw]` と `history hooks codex`。プロンプト本文は
+   長さ＋ハッシュのみ、秘密らしき値は置き換えて記録。
+   Pi / omp 拡張は未実装で、汎用 ingest が受け口になる）
 3. **Phase 3（レビューと改善ループ）**：scope 凍結、
    繰り返し失敗の集計レポート（ツール別エラー率、
    同一 reason の coverage gap の再発）、
