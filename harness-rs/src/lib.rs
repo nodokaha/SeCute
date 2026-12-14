@@ -18,6 +18,8 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod history;
+
 pub const IMAGE: &str = "secute-scanner";
 pub const HARNESS_VERSION: &str = "0.9.0";
 pub const REPORT_SCHEMA_VERSION: u64 = 2;

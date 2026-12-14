@@ -32,6 +32,23 @@ reports and readable articles. This skill is the operating procedure.
 - Read `report.json` from the newest results directory and summarize
   only what the tools actually found (tool, rule/id, file/package).
 
+## Execution history
+
+Every run / fix / triage is recorded in `.secute/events.sqlite`
+in the operator's project directory. Before repeating a check,
+query what already happened instead of guessing:
+
+```bash
+seccheck history sessions
+seccheck history actions --status error
+seccheck history actions --search <tool-or-reason>
+seccheck history timeline <session-id>
+```
+
+A missing record is not proof an execution did not happen
+(recording can be disabled with `--no-history`). Finding bodies
+are not stored; read the referenced report.json for details.
+
 ## Drafting a report
 
 - Use `templates/report.md`. Fill it from the tracker item fields

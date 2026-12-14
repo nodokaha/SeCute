@@ -122,3 +122,10 @@ jobs:
       - name: Assert the bad citation is drifted
         run: python3 scripts/assert_bin_control.py
              bin-bad-results/*/report.json bad
+      - name: Assert executions were recorded in the history store
+        # Recording is best-effort and never fails a scan, so
+        # green scans alone do not prove .secute/events.sqlite
+        # was written. The job above ran run x7, fix x2 and
+        # triage x1; all ten must be in the store and searchable.
+        run: python3 scripts/assert_history.py
+             ./harness-rs/target/release/seccheck 10

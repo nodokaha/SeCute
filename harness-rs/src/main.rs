@@ -43,6 +43,9 @@ enum Command {
         /// bin profile: selector queue limit
         #[arg(long, default_value_t = 50)]
         queue_limit: usize,
+        /// Do not record this execution in .secute/events.sqlite
+        #[arg(long)]
+        no_history: bool,
     },
     /// Apply fixes from a previous report to a copy of the target.
     /// Default mode: dependency version bumps (Phase 1). With
@@ -63,6 +66,9 @@ enum Command {
         /// Code-fix mode: directory holding proposals.json + diffs
         #[arg(long)]
         proposals: Option<PathBuf>,
+        /// Do not record this execution in .secute/events.sqlite
+        #[arg(long)]
+        no_history: bool,
     },
     /// Triage a report's SCA findings by reachability
     /// (docs/plan-triage.md): a deterministic usage search over
@@ -86,6 +92,55 @@ enum Command {
         /// Maximum number of findings the LLM stage judges
         #[arg(long, default_value_t = 20)]
         llm_limit: usize,
+        /// Do not record this execution in .secute/events.sqlite
+        #[arg(long)]
+        no_history: bool,
+    },
+    /// Inspect the project-local execution history
+    /// (.secute/events.sqlite, docs/plan-agent-telemetry.md)
+    History {
+        /// Project directory holding .secute/
+        #[arg(long, default_value = ".")]
+        project: String,
+        #[command(subcommand)]
+        cmd: HistoryCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HistoryCmd {
+    /// Create .secute/events.sqlite and gitignore it
+    Init,
+    /// List recorded executions, newest first
+    Sessions {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show one session's events in order (id prefix accepted)
+    Timeline {
+        session: String,
+    },
+    /// Search tool actions across sessions, newest first
+    Actions {
+        /// Substring matched against tool, status and detail
+        #[arg(long)]
+        search: Option<String>,
+        /// Exact status filter (passed / findings / error / ...)
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Check store integrity, permissions and gitignore state
+    Doctor,
+    /// Delete recorded sessions by id prefix or start date
+    Purge {
+        /// Delete sessions started before this ISO date/datetime
+        #[arg(long)]
+        before: Option<String>,
+        /// Delete one session (id prefix accepted)
+        #[arg(long)]
+        session: Option<String>,
     },
 }
 
@@ -116,12 +171,108 @@ fn harness_dir(exe_dir: &Path) -> PathBuf {
     candidates[2].clone()
 }
 
+
+/// Best-effort history recording: a store failure warns but
+/// never fails the scan itself.
+fn record_history(
+    no_history: bool,
+    command: &str,
+    profile: Option<&str>,
+    target: &Path,
+    report: &serde_json::Value,
+    report_path: &Path,
+) {
+    if no_history || !h::history::enabled_by_env() {
+        return;
+    }
+    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match h::history::record_report(&project, command, profile, target, report, report_path) {
+        Ok(id) => println!("history: session {id}"),
+        Err(msg) => eprintln!("seccheck: warning: history not recorded: {msg}"),
+    }
+}
+
+fn run_history_cli(project_raw: &str, cmd: &HistoryCmd) -> ! {
+    let project = abspath(project_raw);
+    let result: Result<(), String> = (|| {
+        match cmd {
+            HistoryCmd::Init => {
+                let db = h::history::init(&project)?;
+                println!("history store: {}", db.display());
+            }
+            HistoryCmd::Sessions { limit } => {
+                for r in h::history::sessions(&project, *limit)? {
+                    println!(
+                        "{}  {}  {}  profile={}  overall={}  findings={}  events={}",
+                        &r.session_id[..12.min(r.session_id.len())],
+                        r.started_at,
+                        r.command,
+                        r.profile.as_deref().unwrap_or("-"),
+                        r.overall.as_deref().unwrap_or("unknown"),
+                        r.findings.unwrap_or(0),
+                        r.events,
+                    );
+                }
+            }
+            HistoryCmd::Timeline { session } => {
+                for e in h::history::timeline(&project, session)? {
+                    println!(
+                        "{:>3}  {}  {}{}{}",
+                        e.seq,
+                        e.kind,
+                        e.tool.as_deref().unwrap_or(""),
+                        e.status.as_deref().map(|s| format!(" [{s}]")).unwrap_or_default(),
+                        e.detail.as_deref().map(|d| format!("  {d}")).unwrap_or_default(),
+                    );
+                }
+            }
+            HistoryCmd::Actions { search, status, limit } => {
+                for e in h::history::actions(
+                    &project,
+                    search.as_deref(),
+                    status.as_deref(),
+                    *limit,
+                )? {
+                    println!(
+                        "{}  {}  [{}]  {}",
+                        &e.session_id[..12.min(e.session_id.len())],
+                        e.tool.as_deref().unwrap_or(""),
+                        e.status.as_deref().unwrap_or("unknown"),
+                        e.detail.as_deref().unwrap_or(""),
+                    );
+                }
+            }
+            HistoryCmd::Doctor => {
+                for line in h::history::doctor(&project)? {
+                    println!("{line}");
+                }
+            }
+            HistoryCmd::Purge { before, session } => {
+                if before.is_none() && session.is_none() {
+                    return Err("purge needs --before or --session".into());
+                }
+                let n = h::history::purge(&project, before.as_deref(), session.as_deref())?;
+                println!("purged {n} session(s)");
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(msg) => {
+            eprintln!("seccheck: error: {msg}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn run_triage_cli(
     target_raw: &str,
     report_path: &Path,
     out: &str,
     llm: bool,
     llm_limit: usize,
+    no_history: bool,
 ) -> ! {
     let target = abspath(target_raw);
     if !target.is_dir() {
@@ -136,6 +287,14 @@ fn run_triage_cli(
     if report.is_null() {
         std::process::exit(outcome.exit_code);
     }
+    record_history(
+        no_history,
+        "triage",
+        None,
+        &target,
+        report,
+        &out_dir.join("triage-report.json"),
+    );
     println!(
         "triage report: {}",
         out_dir.join("triage-report.json").display()
@@ -180,6 +339,7 @@ fn run_fix_cli(
     report_path: &Path,
     out: &str,
     proposals: Option<&Path>,
+    no_history: bool,
 ) -> ! {
     let target = abspath(target_raw);
     if !target.is_dir() {
@@ -197,6 +357,14 @@ fn run_fix_cli(
         std::process::exit(outcome.exit_code);
     }
     let report = &outcome.report;
+    record_history(
+        no_history,
+        "fix",
+        None,
+        &target,
+        report,
+        &out_dir.join("fix-report.json"),
+    );
     println!(
         "fix report: {}",
         out_dir.join("fix-report.json").display()
@@ -263,6 +431,7 @@ fn run_bin_cli(
     bundle: Option<&Path>,
     analyses: Option<&Path>,
     queue_limit: usize,
+    no_history: bool,
 ) -> ! {
     let target = abspath(target_raw);
     if !target.is_file() {
@@ -281,6 +450,14 @@ fn run_bin_cli(
     let llm = h::llm_config_from_env();
     let outcome = h::run_bin(&target, &out_dir, &opts, llm.as_ref());
     let report = &outcome.report;
+    record_history(
+        no_history,
+        "run",
+        Some("bin"),
+        &target,
+        report,
+        &out_dir.join("report.json"),
+    );
     println!("report: {}", out_dir.join("report.json").display());
     println!("status: {}", report["status"].as_str().unwrap_or(""));
     let s = &report["binary_analysis"]["summary"];
@@ -304,14 +481,18 @@ fn run_bin_cli(
 
 fn main() {
     let cli = Cli::parse();
+    if let Command::History { project, cmd } = &cli.command {
+        run_history_cli(project, cmd);
+    }
     if let Command::Fix {
         target,
         report,
         out,
         proposals,
+        no_history,
     } = &cli.command
     {
-        run_fix_cli(target, report, out, proposals.as_deref());
+        run_fix_cli(target, report, out, proposals.as_deref(), *no_history);
     }
     if let Command::Triage {
         target,
@@ -319,9 +500,10 @@ fn main() {
         out,
         llm,
         llm_limit,
+        no_history,
     } = &cli.command
     {
-        run_triage_cli(target, report, out, *llm, *llm_limit);
+        run_triage_cli(target, report, out, *llm, *llm_limit, *no_history);
     }
     if let Command::Run {
         target,
@@ -331,6 +513,7 @@ fn main() {
         bundle,
         analyses,
         queue_limit,
+        no_history,
         ..
     } = &cli.command
     {
@@ -342,20 +525,23 @@ fn main() {
                 bundle.as_deref(),
                 analyses.as_deref(),
                 *queue_limit,
+                *no_history,
             );
         }
     }
-    let (target_raw, profile, out, network, timeout) = match cli.command {
+    let (target_raw, profile, out, network, timeout, no_history) = match cli.command {
         Command::Run {
             target,
             profile,
             out,
             network,
             timeout,
+            no_history,
             ..
-        } => (target, profile, out, network, timeout),
+        } => (target, profile, out, network, timeout, no_history),
         Command::Fix { .. } => unreachable!("fix is handled above"),
         Command::Triage { .. } => unreachable!("triage is handled above"),
+        Command::History { .. } => unreachable!("history is handled above"),
     };
 
     if h::profile_tools(&profile).is_empty() {
@@ -441,4 +627,12 @@ fn main() {
             println!("{line}");
         }
     }
+    record_history(
+        no_history,
+        "run",
+        Some(&profile),
+        &target,
+        &report,
+        &report_path,
+    );
 }
