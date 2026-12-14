@@ -1,0 +1,520 @@
+//! Project-local execution history (Phase 1 of
+//! docs/plan-agent-telemetry.md).
+//!
+//! Every seccheck execution (run / fix / triage) is recorded as a
+//! session in `.secute/events.sqlite` under the operator's project
+//! directory, with one action event per tool and one coverage
+//! event per ecosystem. The store answers cross-run questions a
+//! single report.json cannot: which tool keeps failing the same
+//! way, which coverage gaps recur, what happened in a past run.
+//!
+//! Boundaries, deliberately stricter than a general agent
+//! telemetry log:
+//! - Finding bodies are never stored. Only counts, statuses and
+//!   short detail strings, so secrets a scanner found do not get
+//!   a second home here.
+//! - The target is identified by a hash of its path, not the
+//!   path itself.
+//! - `.secute/` is added to .gitignore; the database file is
+//!   mode 600; a symlinked store directory or database is
+//!   refused rather than followed.
+//! - Records are the operator's: `purge` deletes by session or
+//!   by date. Absence of a record is not proof nothing happened;
+//!   doctor and summary output say so.
+
+use rusqlite::{params, Connection};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+pub const STORE_DIR: &str = ".secute";
+pub const DB_FILE: &str = "events.sqlite";
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_symlink(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+pub fn store_dir(project: &Path) -> PathBuf {
+    project.join(STORE_DIR)
+}
+
+pub fn db_path(project: &Path) -> PathBuf {
+    store_dir(project).join(DB_FILE)
+}
+
+/// Create the store directory and database if needed, add
+/// `.secute/` to .gitignore when the project is a git work tree,
+/// and return the database path. Refuses symlinked paths.
+pub fn init(project: &Path) -> Result<PathBuf, String> {
+    let dir = store_dir(project);
+    if is_symlink(&dir) {
+        return Err(format!("refusing symlinked store directory: {}", dir.display()));
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let db = db_path(project);
+    if is_symlink(&db) {
+        return Err(format!("refusing symlinked database: {}", db.display()));
+    }
+    let conn = open_conn(&db)?;
+    create_schema(&conn)?;
+    drop(conn);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600));
+    }
+    ensure_gitignore(project);
+    Ok(db)
+}
+
+fn ensure_gitignore(project: &Path) {
+    if !project.join(".git").exists() {
+        return;
+    }
+    let gi = project.join(".gitignore");
+    let current = std::fs::read_to_string(&gi).unwrap_or_default();
+    if current.lines().any(|l| l.trim() == ".secute/" || l.trim() == ".secute") {
+        return;
+    }
+    let mut next = current;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(".secute/\n");
+    let _ = std::fs::write(&gi, next);
+}
+
+fn open_conn(db: &Path) -> Result<Connection, String> {
+    Connection::open(db).map_err(|e| format!("cannot open {}: {e}", db.display()))
+}
+
+fn create_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            ended_at TEXT,
+            command TEXT NOT NULL,
+            profile TEXT,
+            target_id TEXT NOT NULL,
+            overall TEXT,
+            findings INTEGER,
+            report_ref TEXT,
+            report_sha256 TEXT
+        );
+        CREATE TABLE IF NOT EXISTS events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL REFERENCES sessions(session_id),
+            seq INTEGER NOT NULL,
+            ts TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            tool TEXT,
+            status TEXT,
+            detail TEXT
+        );
+        CREATE INDEX IF NOT EXISTS events_session_seq
+            ON events(session_id, seq);
+        CREATE INDEX IF NOT EXISTS events_kind_status
+            ON events(kind, status);",
+    )
+    .map_err(|e| format!("cannot create schema: {e}"))
+}
+
+fn open_existing(project: &Path) -> Result<Connection, String> {
+    let db = db_path(project);
+    if is_symlink(&store_dir(project)) || is_symlink(&db) {
+        return Err("refusing symlinked history store".into());
+    }
+    if !db.exists() {
+        return Err(format!(
+            "no history store at {} (run a scan or `seccheck history init`)",
+            db.display()
+        ));
+    }
+    open_conn(&db)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max).collect();
+        format!("{cut}...")
+    }
+}
+
+/// Record one finished seccheck execution. `report` is the same
+/// value written to report.json / fix-report.json /
+/// triage-report.json; only counts and statuses are extracted.
+pub fn record_report(
+    project: &Path,
+    command: &str,
+    profile: Option<&str>,
+    target: &Path,
+    report: &Value,
+    report_path: &Path,
+) -> Result<String, String> {
+    let db = init(project)?;
+    let mut conn = open_conn(&db)?;
+    let now = crate::now_iso_seconds();
+    let report_sha = std::fs::read(report_path)
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seed = format!(
+        "{}:{}:{}:{}:{}",
+        now,
+        nanos,
+        std::process::id(),
+        command,
+        report_sha
+    );
+    let session_id = sha256_hex(seed.as_bytes())[..32].to_string();
+    let target_id = sha256_hex(target.to_string_lossy().as_bytes());
+    let overall = report["status"]
+        .as_str()
+        .or_else(|| report["overall"].as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let findings = report["summary"]["total_findings"]
+        .as_u64()
+        .or_else(|| report["summary"]["total"].as_u64())
+        .or_else(|| report["findings"].as_array().map(|a| a.len() as u64))
+        .unwrap_or(0) as i64;
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("cannot start transaction: {e}"))?;
+    tx.execute(
+        "INSERT INTO sessions (session_id, started_at, ended_at, command,
+         profile, target_id, overall, findings, report_ref, report_sha256)
+         VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            session_id,
+            now,
+            command,
+            profile,
+            target_id,
+            overall,
+            findings,
+            report_path.to_string_lossy(),
+            report_sha,
+        ],
+    )
+    .map_err(|e| format!("cannot record session: {e}"))?;
+
+    let mut seq = 0i64;
+    let mut insert = |kind: &str,
+                      tool: Option<&str>,
+                      status: Option<&str>,
+                      detail: &str|
+     -> Result<(), String> {
+        seq += 1;
+        tx.execute(
+            "INSERT INTO events (session_id, seq, ts, kind, tool, status, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![session_id, seq, now, kind, tool, status, detail],
+        )
+        .map_err(|e| format!("cannot record event: {e}"))?;
+        Ok(())
+    };
+
+    insert(
+        "session.started",
+        None,
+        None,
+        &format!("command={command} profile={}", profile.unwrap_or("-")),
+    )?;
+
+    // Scanner tools (run / bin reports).
+    if let Some(tools) = report["tools"].as_object() {
+        for (tool, data) in tools {
+            let status = data["status"].as_str().unwrap_or("unknown");
+            let count = data["findings"].as_array().map(|a| a.len()).unwrap_or(0);
+            let detail = data["detail"].as_str().unwrap_or("");
+            insert(
+                "action.result",
+                Some(tool),
+                Some(status),
+                &truncate(&format!("findings={count} {detail}"), 240),
+            )?;
+        }
+    }
+    // Fix actions (fix-report.json).
+    if let Some(actions) = report["actions"].as_array() {
+        for a in actions {
+            let tool = a["kind"].as_str().unwrap_or("fix");
+            let status = a["status"].as_str().unwrap_or("unknown");
+            let id = a["id"].as_str().unwrap_or("");
+            let package = a["package"].as_str().unwrap_or("");
+            insert(
+                "action.result",
+                Some(tool),
+                Some(status),
+                &truncate(&format!("id={id} package={package}"), 240),
+            )?;
+        }
+    }
+    // Triage entries (triage-report.json): verdicts are the
+    // action results; evidence text is not stored.
+    if let Some(entries) = report["entries"].as_array() {
+        for e in entries {
+            let tool = e["tool"].as_str().unwrap_or("triage");
+            let status = e["verdict"].as_str().unwrap_or("unknown");
+            let id = e["id"].as_str().unwrap_or("");
+            let package = e["package"].as_str().unwrap_or("");
+            insert(
+                "action.result",
+                Some(tool),
+                Some(status),
+                &truncate(&format!("id={id} package={package}"), 240),
+            )?;
+        }
+    }
+    // Coverage per ecosystem, with the reason kept attached so a
+    // recurring gap can be searched by its reason.
+    if let Some(coverage) = report["coverage"].as_object() {
+        for (eco, data) in coverage {
+            if let Some(status) = data["status"].as_str() {
+                let reason = data["reason"].as_str().unwrap_or("");
+                let unresolved = data["unresolved"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                insert(
+                    "coverage",
+                    Some(eco),
+                    Some(status),
+                    &truncate(&format!("unresolved={unresolved} {reason}"), 240),
+                )?;
+            }
+        }
+    }
+
+    insert(
+        "session.ended",
+        None,
+        Some(&overall),
+        &format!("findings={findings}"),
+    )?;
+    tx.commit()
+        .map_err(|e| format!("cannot commit history: {e}"))?;
+    Ok(session_id)
+}
+
+#[derive(Debug)]
+pub struct SessionRow {
+    pub session_id: String,
+    pub started_at: String,
+    pub command: String,
+    pub profile: Option<String>,
+    pub overall: Option<String>,
+    pub findings: Option<i64>,
+    pub events: i64,
+}
+
+pub fn sessions(project: &Path, limit: usize) -> Result<Vec<SessionRow>, String> {
+    let conn = open_existing(project)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.session_id, s.started_at, s.command, s.profile,
+                    s.overall, s.findings, COUNT(e.event_id)
+             FROM sessions s LEFT JOIN events e
+               ON e.session_id = s.session_id
+             GROUP BY s.session_id
+             ORDER BY s.started_at DESC, s.rowid DESC LIMIT ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![limit as i64], |r| {
+            Ok(SessionRow {
+                session_id: r.get(0)?,
+                started_at: r.get(1)?,
+                command: r.get(2)?,
+                profile: r.get(3)?,
+                overall: r.get(4)?,
+                findings: r.get(5)?,
+                events: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[derive(Debug)]
+pub struct EventRow {
+    pub seq: i64,
+    pub ts: String,
+    pub kind: String,
+    pub tool: Option<String>,
+    pub status: Option<String>,
+    pub detail: Option<String>,
+    pub session_id: String,
+}
+
+pub fn timeline(project: &Path, session_id: &str) -> Result<Vec<EventRow>, String> {
+    let conn = open_existing(project)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, ts, kind, tool, status, detail, session_id
+             FROM events WHERE session_id LIKE ?1 || '%'
+             ORDER BY session_id, seq",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![session_id], |r| {
+            Ok(EventRow {
+                seq: r.get(0)?,
+                ts: r.get(1)?,
+                kind: r.get(2)?,
+                tool: r.get(3)?,
+                status: r.get(4)?,
+                detail: r.get(5)?,
+                session_id: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// Tool actions across sessions, newest first. `search` matches
+/// tool, status and detail text; `status` filters exactly.
+pub fn actions(
+    project: &Path,
+    search: Option<&str>,
+    status: Option<&str>,
+    limit: usize,
+) -> Result<Vec<EventRow>, String> {
+    let conn = open_existing(project)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, ts, kind, tool, status, detail, session_id
+             FROM events
+             WHERE kind = 'action.result'
+               AND (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL
+                    OR instr(lower(coalesce(tool,'')), lower(?2)) > 0
+                    OR instr(lower(coalesce(status,'')), lower(?2)) > 0
+                    OR instr(lower(coalesce(detail,'')), lower(?2)) > 0)
+             ORDER BY event_id DESC LIMIT ?3",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![status, search, limit as i64], |r| {
+            Ok(EventRow {
+                seq: r.get(0)?,
+                ts: r.get(1)?,
+                kind: r.get(2)?,
+                tool: r.get(3)?,
+                status: r.get(4)?,
+                detail: r.get(5)?,
+                session_id: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn doctor(project: &Path) -> Result<Vec<String>, String> {
+    let db = db_path(project);
+    let mut lines = vec![format!("store: {}", db.display())];
+    if !db.exists() {
+        lines.push("status: not initialized".into());
+        return Ok(lines);
+    }
+    if is_symlink(&store_dir(project)) || is_symlink(&db) {
+        lines.push("status: REFUSED (symlinked store)".into());
+        return Ok(lines);
+    }
+    let conn = open_conn(&db)?;
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap_or_else(|_| "unknown".into());
+    lines.push(format!("integrity: {integrity}"));
+    let sessions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap_or(0);
+    let events: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap_or(0);
+    lines.push(format!("sessions: {sessions}  events: {events}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = std::fs::metadata(&db) {
+            lines.push(format!("db permissions: {:o}", m.permissions().mode() & 0o777));
+        }
+    }
+    let gi = std::fs::read_to_string(project.join(".gitignore")).unwrap_or_default();
+    let ignored = gi.lines().any(|l| l.trim() == ".secute/" || l.trim() == ".secute");
+    lines.push(format!(
+        "gitignore: {}",
+        if ignored { ".secute/ ignored" } else { ".secute/ NOT ignored" }
+    ));
+    lines.push(
+        "coverage: seccheck executions only; a missing record is not proof \
+         an execution did not happen"
+            .into(),
+    );
+    Ok(lines)
+}
+
+/// Delete sessions (and their events) by id prefix or by start
+/// date (`before`, ISO date/datetime string comparison).
+/// Returns the number of sessions removed.
+pub fn purge(
+    project: &Path,
+    before: Option<&str>,
+    session: Option<&str>,
+) -> Result<usize, String> {
+    let mut conn = open_existing(project)?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("cannot start transaction: {e}"))?;
+    let ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT session_id FROM sessions
+                 WHERE (?1 IS NULL OR started_at < ?1)
+                   AND (?2 IS NULL OR session_id LIKE ?2 || '%')",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![before, session], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for id in &ids {
+        tx.execute("DELETE FROM events WHERE session_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(ids.len())
+}
+
+/// Recording is on unless SECUTE_HISTORY=off or the caller
+/// passes --no-history.
+pub fn enabled_by_env() -> bool {
+    std::env::var("SECUTE_HISTORY")
+        .map(|v| v != "off" && v != "0")
+        .unwrap_or(true)
+}

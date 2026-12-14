@@ -64,6 +64,26 @@ docker build -f harness/Dockerfile.scanner -t secute-scanner harness
 
 結果の読み方・安全特性の詳細は [harness/README.md](harness/README.md) を参照。
 
+### 実行履歴（history）
+
+`run` / `fix` / `triage` の各実行は、操作側プロジェクト直下の
+`.secute/events.sqlite` に session として記録されます（対象の中には
+書きません。`.gitignore` へ自動追加、finding 本文は保存せず件数と
+ステータスのみ）。実行をまたいで「同じツールが同じ理由で失敗して
+いないか」を引くための証跡です。設計は
+[docs/plan-agent-telemetry.md](docs/plan-agent-telemetry.md) を参照。
+
+```bash
+seccheck history sessions                 # 記録された実行の一覧
+seccheck history actions --status error   # 失敗したツール実行を横断検索
+seccheck history timeline <session-id>    # 1回の実行の内訳
+seccheck history doctor                   # ストアの整合性・権限・gitignore 確認
+seccheck history purge --before 2026-01-01
+```
+
+記録を止める場合は各コマンドの `--no-history` か
+`SECUTE_HISTORY=off` を使います。
+
 ## Traffic audit（通信監査）
 
 実行中のアプリが「何を・どこへ送信したか」を監査する単体ツールです。サードパーティのプロキシ製品は使わず、Rust と `openssl` CLI で実装した専用プロキシで通信を記録し、実行ごとに生成する偽の個人データ（カナリア）が許可リスト外へ流れたら検出します。
@@ -156,6 +176,7 @@ CI（GitHub Actions）は push のたびに、テスト一式に加えてスキ�
 - Newsroom：収集→LLM 起草→承認→静的サイト生成まで実装済み（投稿は承認済みキューの先を別途接続する設計。`newsroom/README.md` 参照）
 - Control tower：資産台帳・実施許可・ブラックボックスポスチャ検査・所見集約ダッシュボードまで実装済み（`tower/README.md` 参照）
 - Harness / Traffic audit / Newsroom / Control tower は Rust 実装（旧 Python 実装と出力互換を検証して置き換え済み）。Tracker のみ Python のまま
+- 実行履歴：seccheck の全実行を `.secute/events.sqlite` に記録し横断検索できる（Phase 1。AI セッションの取り込みは今後）
 - 今後の予定：Tracker の分離整理
 
 ## ライセンス
