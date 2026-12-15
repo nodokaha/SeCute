@@ -85,12 +85,26 @@ fn print_report(out_dir: &std::path::Path, report: &serde_json::Value) {
             println!("{line}");
         }
     }
-    let cov = &report["coverage"];
     println!(
-        "coverage: {} requests, {} uninspected tunnels",
-        cov["requests"].as_u64().unwrap_or(0),
-        cov["tunnels_uninspected"].as_u64().unwrap_or(0)
+        "timed out: {}",
+        report["timed_out"].as_bool().unwrap_or(false)
     );
+    let cov = &report["coverage"];
+    let requests = cov["requests"].as_u64().unwrap_or(0);
+    let tunnels_total = cov["tunnels_total"].as_u64().unwrap_or(0);
+    let tunnels_uninspected = cov["tunnels_uninspected"].as_u64().unwrap_or(0);
+    let upstream_errors = cov["upstream_errors"].as_u64().unwrap_or(0);
+    println!("observed coverage:");
+    println!("  HTTP request records: {requests}");
+    println!("  CONNECT tunnel records: {tunnels_total}");
+    println!("  uninspected tunnels: {tunnels_uninspected}");
+    println!("  records with upstream errors: {upstream_errors}");
+    println!(
+        "  note: these are observed proxy records, not a count of all application traffic; uninspected tunnels and upstream errors may overlap"
+    );
+    if requests == 0 && tunnels_total == 0 {
+        println!("  no traffic records were observed; this does not prove the application made no network connections");
+    }
 }
 
 fn main() {

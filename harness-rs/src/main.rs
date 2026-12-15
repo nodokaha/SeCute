@@ -236,6 +236,45 @@ fn record_history(
     }
 }
 
+/// Display coverage separately from findings and tool status. Missing
+/// coverage entries are deliberately not presented as inspected.
+fn print_coverage(report: &serde_json::Value) {
+    let Some(coverage) = report.get("coverage").and_then(|v| v.as_object()) else {
+        println!("coverage: unavailable (report has no coverage section)");
+        return;
+    };
+    println!("coverage:");
+    if coverage.is_empty() {
+        println!("  no coverage entries reported");
+        return;
+    }
+    for (scope, entry) in coverage {
+        let status = entry.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let label = match status {
+            "scanned" => "covered",
+            "partial" => "partially covered",
+            "not_covered" => "not covered",
+            _ => "unknown coverage status",
+        };
+        let basis = entry.get("basis").and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+            .filter(|s| !s.is_empty());
+        let unresolved = entry.get("unresolved").and_then(|v| v.as_array()).map(|v| v.len());
+        let reason = entry.get("reason").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let mut line = format!("  {scope}: {label} ({status})");
+        if let Some(basis) = basis {
+            line += &format!("; basis: {basis}");
+        }
+        if let Some(count) = unresolved {
+            line += &format!("; unresolved entries: {count}");
+        }
+        if let Some(reason) = reason {
+            line += &format!("; {reason}");
+        }
+        println!("{line}");
+    }
+}
+
 fn run_history_cli(project_raw: &str, cmd: &HistoryCmd) -> ! {
     let project = abspath(project_raw);
     let result: Result<(), String> = (|| {
@@ -563,6 +602,7 @@ fn run_bin_cli(
     );
     println!("report: {}", out_dir.join("report.json").display());
     println!("status: {}", report["status"].as_str().unwrap_or(""));
+    print_coverage(report);
     let s = &report["binary_analysis"]["summary"];
     println!(
         "binary analysis: cited: {}, citation drifted: {}, uncited: {}, analysis invalid: {}, no analysis: {}, not configured: {}, not covered: {}",
@@ -708,6 +748,7 @@ fn main() {
     println!("report: {}", report_path.display());
     let status = report["status"].as_str().unwrap_or("");
     println!("status: {status}");
+    print_coverage(&report);
     if status == "failed" && !log.trim().is_empty() {
         let lines: Vec<&str> = log.trim_end().lines().collect();
         let tail = lines[lines.len().saturating_sub(40)..].join("\n");
