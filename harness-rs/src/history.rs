@@ -1081,11 +1081,18 @@ pub fn scope_create(
         }
     } else {
         for prefix in session_prefixes {
+            let escaped = prefix
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
             let mut stmt = tx
-                .prepare("SELECT session_id FROM sessions WHERE session_id LIKE ?1 || '%'")
+                .prepare(
+                    "SELECT session_id FROM sessions \
+                     WHERE session_id LIKE ?1 || '%' ESCAPE '\\'",
+                )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![prefix], |r| r.get::<_, String>(0))
+                .query_map(params![escaped], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
             let matched: Vec<String> = rows
                 .collect::<Result<Vec<_>, _>>()
@@ -1109,11 +1116,12 @@ pub fn scope_create(
         )
         .map_err(|e| e.to_string())?;
     let manifest = sha256_hex(format!("{}\n{}", ids.join("\n"), max_event_id).as_bytes());
+    // A frozen scope is never redefined under the same name:
+    // a citation of name + manifest hash must keep pointing at
+    // the same evidence.
     tx.execute(
         "INSERT INTO scopes (name, created_at, manifest_sha256, session_ids, max_event_id)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(name) DO UPDATE SET created_at=?2, manifest_sha256=?3,
-             session_ids=?4, max_event_id=?5",
+         VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             name,
             now,
@@ -1122,7 +1130,13 @@ pub fn scope_create(
             max_event_id
         ],
     )
-    .map_err(|e| format!("cannot record scope: {e}"))?;
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE constraint") {
+            format!("scope {name} already exists; choose another name")
+        } else {
+            format!("cannot record scope: {e}")
+        }
+    })?;
     tx.commit()
         .map_err(|e| format!("cannot commit history: {e}"))?;
     Ok(ScopeRow {
@@ -1160,16 +1174,22 @@ pub fn scope_list(project: &Path) -> Result<Vec<ScopeRow>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-fn scope_session_ids(conn: &Connection, name: &str) -> Result<Vec<String>, String> {
+fn scope_session_ids(
+    conn: &Connection,
+    name: &str,
+) -> Result<(Vec<String>, i64), String> {
     ensure_scopes_table(conn)?;
-    let ids: String = conn
+    let (ids, max_event_id): (String, i64) = conn
         .query_row(
-            "SELECT session_ids FROM scopes WHERE name = ?1",
+            "SELECT session_ids, max_event_id FROM scopes WHERE name = ?1",
             params![name],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|_| format!("no scope named {name}"))?;
-    serde_json::from_str(&ids).map_err(|e| e.to_string())
+    Ok((
+        serde_json::from_str(&ids).map_err(|e| e.to_string())?,
+        max_event_id,
+    ))
 }
 
 /// Aggregate report over all sessions, or one frozen scope.
@@ -1177,23 +1197,30 @@ fn scope_session_ids(conn: &Connection, name: &str) -> Result<Vec<String>, Strin
 /// section says so instead of implying health.
 pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String> {
     let conn = open_existing(project)?;
+    // The watermark matters as much as the session set: a
+    // session that is still running when the scope is frozen
+    // (the reviewer's own agent session, typically) keeps
+    // recording under the same id, and those later events are
+    // outside the frozen evidence.
+    let (ids, max_event_id): (Vec<String>, i64) = match scope {
+        Some(name) => scope_session_ids(&conn, name)?,
+        None => (Vec::new(), 0),
+    };
     let (filter, scope_note) = match scope {
         Some(name) => {
-            let ids = scope_session_ids(&conn, name)?;
             let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             (
-                format!("AND session_id IN ({placeholders})"),
+                format!("AND session_id IN ({placeholders}) AND event_id <= ?"),
                 format!("scope {name} ({} sessions)", ids.len()),
             )
         }
         None => (String::new(), "all recorded sessions".to_string()),
     };
-    let ids: Vec<String> = match scope {
-        Some(name) => scope_session_ids(&conn, name)?,
-        None => Vec::new(),
-    };
-    let params_dyn: Vec<&dyn rusqlite::ToSql> =
+    let mut params_dyn: Vec<&dyn rusqlite::ToSql> =
         ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+    if scope.is_some() {
+        params_dyn.push(&max_event_id as &dyn rusqlite::ToSql);
+    }
 
     let mut lines = vec![format!("history report: {scope_note}")];
 
@@ -1256,7 +1283,7 @@ pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String
     {
         let sql = format!(
             "SELECT tool, status, detail, COUNT(*) FROM events
-             WHERE kind = 'coverage' AND status != 'scanned' {filter}
+             WHERE kind = 'coverage' AND (status IS NULL OR status != 'scanned') {filter}
              GROUP BY tool, status, detail
              ORDER BY COUNT(*) DESC, tool LIMIT 20"
         );
@@ -1333,7 +1360,7 @@ pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String
             "SELECT tool, detail, COUNT(*), COUNT(DISTINCT session_id) FROM events
              WHERE kind = 'action.started' {filter}
              GROUP BY tool, detail
-             HAVING COUNT(*) >= 3
+             HAVING COUNT(*) >= 3 AND COUNT(DISTINCT session_id) >= 2
              ORDER BY COUNT(*) DESC LIMIT 20"
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;

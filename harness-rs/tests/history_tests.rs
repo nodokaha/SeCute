@@ -341,3 +341,30 @@ fn report_surfaces_coverage_gaps_and_repeated_agent_calls() {
     assert!(text.contains("x3 in 3 session(s) Bash"), "{text}");
     assert!(text.contains("absence is not proof"), "{text}");
 }
+
+#[test]
+fn scope_watermark_excludes_later_events_in_same_session() {
+    let project = temp_project("scope-watermark");
+    let ingest = |detail: &str| {
+        let payload = json!({
+            "session_id": "agent-live",
+            "kind": "action.result",
+            "tool": "Bash",
+            "status": "error",
+            "detail": detail
+        });
+        let event = history::normalize_generic(&payload, false).unwrap();
+        history::ingest(&project, &event).unwrap();
+    };
+    ingest("boom");
+    history::scope_create(&project, "review-1", &[]).unwrap();
+    // The same (still running) session records more afterwards;
+    // the frozen scope must not absorb it.
+    ingest("boom");
+    let scoped = history::report(&project, Some("review-1")).unwrap().join("\n");
+    assert!(scoped.contains("Bash: total=1"), "{scoped}");
+    let all = history::report(&project, None).unwrap().join("\n");
+    assert!(all.contains("Bash: total=2"), "{all}");
+    // A frozen scope is never redefined under the same name.
+    assert!(history::scope_create(&project, "review-1", &[]).is_err());
+}
