@@ -469,8 +469,10 @@ pub fn doctor(project: &Path) -> Result<Vec<String>, String> {
         if ignored { ".secute/ ignored" } else { ".secute/ NOT ignored" }
     ));
     lines.push(
-        "coverage: seccheck executions only; a missing record is not proof \
-         an execution did not happen"
+        "coverage: seccheck executions and agent events reported through \
+         hooks; subprocess file/network activity is not visible, hook \
+         configuration is not proof of recording, and a missing record \
+         is not proof nothing happened"
             .into(),
     );
     Ok(lines)
@@ -517,4 +519,499 @@ pub fn enabled_by_env() -> bool {
     std::env::var("SECUTE_HISTORY")
         .map(|v| v != "off" && v != "0")
         .unwrap_or(true)
+}
+
+// ----------------------------------------------------------------
+// Phase 2: agent session ingest (docs/plan-agent-telemetry.md).
+//
+// A BYO AI agent's session is recorded into the same store as
+// seccheck's own executions, via `seccheck history ingest`
+// (generic JSON) or generated Codex hooks. The boundaries are
+// stricter than a general telemetry log:
+// - Prompt bodies are not stored by default: length and hash
+//   only. `--record-raw` is the explicit opt-in.
+// - Tool arguments and results pass through `redact`, which
+//   replaces secret-looking values with a hash and length.
+// - Coverage is what the agent reported through its hooks.
+//   Subprocess file/network activity is not visible, and doctor
+//   says so; a missing record proves nothing.
+
+/// Replace secret-looking values with `[redacted sha256:… len=N]`.
+/// Hand-rolled on purpose: the crate stays free of a regex
+/// dependency, and the patterns are the ones that actually show
+/// up in tool arguments (key=value, Bearer, known token
+/// prefixes, private-key blocks, long opaque tokens).
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // URL userinfo: scheme://user:password@host. The password
+        // sits between the first ':' after "://" and the '@'.
+        if text[i..].starts_with("://") {
+            let rest = &text[i + 3..];
+            let authority_end = rest
+                .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            if let Some(at) = authority.rfind('@') {
+                if let Some(colon) = authority[..at].find(':') {
+                    let pw_start = i + 3 + colon + 1;
+                    let pw_end = i + 3 + at;
+                    if pw_end > pw_start {
+                        out.push_str(&text[i..pw_start]);
+                        out.push_str(&redacted_marker(&text[pw_start..pw_end]));
+                        i = pw_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Private-key block: swallow through the END marker.
+        if text[i..].starts_with("-----BEGIN") && text[i..].contains("PRIVATE KEY-----") {
+            let end = text[i..]
+                .find("-----END")
+                .and_then(|e| text[i + e..].find("-----").map(|f| i + e + f + 5))
+                .unwrap_or(text.len());
+            out.push_str(&redacted_marker(&text[i..end]));
+            i = end;
+            continue;
+        }
+        // Bearer / Basic credentials.
+        if (text[i..].starts_with("Bearer ")
+            || text[i..].starts_with("bearer ")
+            || text[i..].starts_with("Basic ")
+            || text[i..].starts_with("basic "))
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let start = i + text[i..].find(' ').unwrap() + 1;
+            let mut end = start;
+            while end < bytes.len() && is_token_byte(bytes[end]) {
+                end += 1;
+            }
+            out.push_str(&text[i..start]);
+            if end > start {
+                out.push_str(&redacted_marker(&text[start..end]));
+            }
+            i = end;
+            continue;
+        }
+        // key=value / key: value with a secret-looking key.
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let mut kend = i;
+            while kend < bytes.len()
+                && (bytes[kend].is_ascii_alphanumeric() || bytes[kend] == b'_' || bytes[kend] == b'-')
+            {
+                kend += 1;
+            }
+            let key = &text[i..kend];
+            let mut j = kend;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            // key=value / key: value, plus the CLI flag form
+            // --password value (space-separated, no '=').
+            let flag_form = i >= 2 && &text[i - 2..i] == "--" && j > kend;
+            if j < bytes.len()
+                && ((bytes[j] == b'=' || bytes[j] == b':') || flag_form)
+                && is_secret_key(key)
+            {
+                let mut vstart = if flag_form && bytes[j] != b'=' && bytes[j] != b':' {
+                    j
+                } else {
+                    j + 1
+                };
+                while vstart < bytes.len() && (bytes[vstart] == b' ' || bytes[vstart] == b'\t') {
+                    vstart += 1;
+                }
+                let quote = if vstart < bytes.len()
+                    && (bytes[vstart] == b'"' || bytes[vstart] == b'\'')
+                {
+                    Some(bytes[vstart])
+                } else {
+                    None
+                };
+                if quote.is_some() {
+                    vstart += 1;
+                }
+                let mut vend = vstart;
+                while vend < bytes.len() {
+                    let b = bytes[vend];
+                    if let Some(q) = quote {
+                        if b == q {
+                            break;
+                        }
+                    } else if b == b' ' || b == b'\t' || b == b'\n' || b == b','
+                        || b == b';' || b == b'"' || b == b'\'' || b == b'}' || b == b']'
+                    {
+                        break;
+                    }
+                    vend += 1;
+                }
+                if vend > vstart {
+                    let word = &text[vstart..vend];
+                    if word.eq_ignore_ascii_case("bearer")
+                        || word.eq_ignore_ascii_case("basic")
+                    {
+                        let mut tstart = vend;
+                        while tstart < bytes.len() && bytes[tstart] == b' ' {
+                            tstart += 1;
+                        }
+                        let mut tend = tstart;
+                        while tend < bytes.len() && is_token_byte(bytes[tend]) {
+                            tend += 1;
+                        }
+                        if tend > tstart {
+                            out.push_str(&text[i..tstart]);
+                            out.push_str(&redacted_marker(&text[tstart..tend]));
+                            i = tend;
+                            continue;
+                        }
+                    }
+                    out.push_str(&text[i..vstart]);
+                    out.push_str(&redacted_marker(word));
+                    i = vend;
+                    continue;
+                }
+            }
+            // Known token prefixes and long opaque tokens, checked
+            // at token boundaries.
+            let mut tend = i;
+            while tend < bytes.len() && is_token_byte(bytes[tend]) {
+                tend += 1;
+            }
+            let token = &text[i..tend];
+            if is_secret_token(token) {
+                out.push_str(&redacted_marker(token));
+            } else {
+                out.push_str(token);
+            }
+            i = tend;
+            continue;
+        }
+        // Copy one UTF-8 char.
+        let ch_len = utf8_len(bytes[i]);
+        out.push_str(&text[i..(i + ch_len).min(text.len())]);
+        i += ch_len;
+    }
+    out
+}
+
+fn redacted_marker(secret: &str) -> String {
+    format!(
+        "[redacted sha256:{} len={}]",
+        &sha256_hex(secret.as_bytes())[..8],
+        secret.len()
+    )
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    [
+        "password", "passwd", "secret", "token", "api_key", "apikey",
+        "api-key", "auth", "credential", "private_key", "access_key",
+        "client_secret", "session_key",
+    ]
+    .iter()
+    .any(|s| k.contains(s))
+}
+
+fn is_secret_token(token: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-",
+        "sk-ant-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+        "glpat-", "AKIA", "ASIA",
+    ];
+    if PREFIXES.iter().any(|p| token.starts_with(p)) && token.len() >= 12 {
+        return true;
+    }
+    // Long opaque token: 40+ chars, mixed letters and digits, no
+    // path or sentence punctuation. Hashes of 32 hex chars (our
+    // own session ids) stay readable.
+    token.len() >= 40
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && token.bytes().any(|b| b.is_ascii_digit())
+        && token.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// One normalized agent event, ready to store.
+pub struct AgentEvent {
+    pub session_id: String,
+    pub agent: String,
+    pub kind: String,
+    pub tool: Option<String>,
+    pub status: Option<String>,
+    pub detail: String,
+    pub cwd: Option<String>,
+    pub ends_session: bool,
+}
+
+fn summarize(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Normalize a generic ingest payload:
+/// `{session_id, agent?, kind, tool?, status?, detail?, prompt?, cwd?}`.
+pub fn normalize_generic(payload: &Value, record_raw: bool) -> Result<AgentEvent, String> {
+    let kind = payload["kind"]
+        .as_str()
+        .ok_or("ingest payload needs a string \"kind\"")?
+        .to_string();
+    let session_id = payload["session_id"]
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            sha256_hex(format!("{}:{}", crate::now_iso_seconds(), std::process::id()).as_bytes())
+                [..32]
+                .to_string()
+        });
+    let mut detail = payload["detail"].as_str().unwrap_or("").to_string();
+    if let Some(prompt) = payload["prompt"].as_str() {
+        detail = if record_raw {
+            truncate(prompt, 2000)
+        } else {
+            format!(
+                "prompt_len={} prompt_sha256={}",
+                prompt.len(),
+                &sha256_hex(prompt.as_bytes())[..16]
+            )
+        };
+    } else if !record_raw {
+        detail = redact(&detail);
+    }
+    Ok(AgentEvent {
+        session_id,
+        agent: payload["agent"].as_str().unwrap_or("generic").to_string(),
+        ends_session: kind == "session.ended",
+        kind,
+        tool: payload["tool"].as_str().map(|s| s.to_string()),
+        status: payload["status"].as_str().map(|s| s.to_string()),
+        detail: truncate(&detail, 500),
+        cwd: payload["cwd"].as_str().map(|s| s.to_string()),
+    })
+}
+
+/// Normalize a Codex hook payload (`hook_event_name`, `session_id`,
+/// `tool_name`, `tool_input`, `tool_response`, `prompt`, `cwd`).
+pub fn normalize_codex(payload: &Value, record_raw: bool) -> Result<AgentEvent, String> {
+    let event = payload["hook_event_name"]
+        .as_str()
+        .ok_or("codex hook payload needs \"hook_event_name\"")?;
+    let session_id = payload["session_id"]
+        .as_str()
+        .or_else(|| payload["thread_id"].as_str())
+        .ok_or("codex hook payload needs \"session_id\"")?
+        .to_string();
+    let tool = payload["tool_name"].as_str().map(|s| s.to_string());
+    let (kind, status, detail, ends_session) = match event {
+        "SessionStart" => (
+            "session.started",
+            None,
+            format!("source={}", payload["source"].as_str().unwrap_or("-")),
+            false,
+        ),
+        "SessionEnd" => ("session.ended", None, String::new(), true),
+        "UserPromptSubmit" => {
+            let prompt = payload["prompt"].as_str().unwrap_or("");
+            let detail = if record_raw {
+                truncate(prompt, 2000)
+            } else {
+                format!(
+                    "prompt_len={} prompt_sha256={}",
+                    prompt.len(),
+                    &sha256_hex(prompt.as_bytes())[..16]
+                )
+            };
+            ("prompt.submitted", None, detail, false)
+        }
+        "PreToolUse" => {
+            let input = summarize(&payload["tool_input"]);
+            (
+                "action.started",
+                None,
+                if record_raw { input } else { redact(&input) },
+                false,
+            )
+        }
+        "PostToolUse" => {
+            let response = &payload["tool_response"];
+            let status = match response["exit_code"].as_i64() {
+                Some(0) => "passed",
+                Some(_) => "error",
+                None => "unknown",
+            };
+            let body = summarize(response);
+            (
+                "action.result",
+                Some(status.to_string()),
+                if record_raw { body } else { redact(&body) },
+                false,
+            )
+        }
+        "PermissionRequest" => ("permission.requested", None, String::new(), false),
+        "Stop" => ("turn.ended", None, String::new(), false),
+        other => ("agent.event", None, format!("hook_event={other}"), false),
+    };
+    Ok(AgentEvent {
+        session_id,
+        agent: "codex".to_string(),
+        kind: kind.to_string(),
+        tool,
+        status,
+        detail: truncate(&detail, 500),
+        cwd: payload["cwd"].as_str().map(|s| s.to_string()),
+        ends_session,
+    })
+}
+
+/// Store one normalized agent event, creating the session row on
+/// first sight. Returns the session id.
+pub fn ingest(project: &Path, event: &AgentEvent) -> Result<String, String> {
+    let db = init(project)?;
+    let mut conn = open_conn(&db)?;
+    let now = crate::now_iso_seconds();
+    let target_id = sha256_hex(
+        event
+            .cwd
+            .as_deref()
+            .unwrap_or(&project.to_string_lossy())
+            .as_bytes(),
+    );
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("cannot start transaction: {e}"))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO sessions (session_id, started_at, ended_at,
+         command, profile, target_id, overall, findings, report_ref,
+         report_sha256)
+         VALUES (?1, ?2, NULL, 'agent', ?3, ?4, 'unknown', 0, NULL, NULL)",
+        params![event.session_id, now, event.agent, target_id],
+    )
+    .map_err(|e| format!("cannot record agent session: {e}"))?;
+    let seq: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
+            params![event.session_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO events (session_id, seq, ts, kind, tool, status, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event.session_id,
+            seq,
+            now,
+            event.kind,
+            event.tool,
+            event.status,
+            event.detail
+        ],
+    )
+    .map_err(|e| format!("cannot record agent event: {e}"))?;
+    if event.ends_session {
+        tx.execute(
+            "UPDATE sessions SET ended_at = ?2 WHERE session_id = ?1",
+            params![event.session_id, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit()
+        .map_err(|e| format!("cannot commit history: {e}"))?;
+    Ok(event.session_id.clone())
+}
+
+/// Codex hook events worth recording. Trust is the operator's
+/// decision in Codex's /hooks UI; generating the file records
+/// nothing by itself, and doctor says so.
+pub const CODEX_HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "Stop",
+];
+
+/// Write or merge `.codex/hooks.json` so Codex hooks feed
+/// `seccheck history ingest --format codex`. Existing entries are
+/// preserved; our entry is added once per event. The command
+/// embeds this machine's absolute binary and project paths, so
+/// the file is not portable — the caller warns about that.
+pub fn hooks_codex(project: &Path, binary: &Path) -> Result<PathBuf, String> {
+    let dir = project.join(".codex");
+    if is_symlink(&dir) {
+        return Err(format!("refusing symlinked directory: {}", dir.display()));
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join("hooks.json");
+    if is_symlink(&path) {
+        return Err(format!("refusing symlinked file: {}", path.display()));
+    }
+    let mut root: Value = if path.exists() {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?
+    } else {
+        serde_json::json!({})
+    };
+    let command = format!(
+        "{} history --project {} ingest --format codex",
+        binary.display(),
+        project.display()
+    );
+    let hooks = root
+        .as_object_mut()
+        .ok_or("hooks.json root is not an object")?
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}));
+    let hooks = hooks
+        .as_object_mut()
+        .ok_or("hooks.json \"hooks\" is not an object")?;
+    for event in CODEX_HOOK_EVENTS {
+        let entries = hooks
+            .entry(event.to_string())
+            .or_insert_with(|| serde_json::json!([]));
+        let entries = entries
+            .as_array_mut()
+            .ok_or_else(|| format!("hooks.json \"{event}\" is not an array"))?;
+        let already = entries.iter().any(|e| {
+            e["hooks"]
+                .as_array()
+                .map(|hs| hs.iter().any(|h| h["command"].as_str() == Some(&command)))
+                .unwrap_or(false)
+        });
+        if !already {
+            entries.push(serde_json::json!({
+                "hooks": [{ "type": "command", "command": command }]
+            }));
+        }
+    }
+    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text + "\n")
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
 }

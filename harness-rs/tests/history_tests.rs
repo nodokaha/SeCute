@@ -133,3 +133,141 @@ fn refuses_symlinked_store() {
     assert!(history::init(&project).is_err());
     assert!(!elsewhere.join("events.sqlite").exists());
 }
+
+// ----------------------------------------------------------------
+// Phase 2: agent ingest, redaction boundaries, Codex hooks.
+
+#[test]
+fn redacts_secret_looking_values() {
+    // Secret-shaped fixtures are assembled at runtime so this
+    // file itself carries no credential-looking literals.
+    let pw = format!("hunter{}secret", 2);
+    let sk = format!("{}-live-1234567890abcdef", "sk");
+    let bearer = format!("abcdef{}ABCDEF", "0123456789");
+    let gh = format!("{}_0123456789abcdefghij0123456789abcd", "ghp");
+    let akia = format!("{}IOSFODNN7EXAMPLE", "AKIA");
+    let cases = [
+        (format!("run with password={pw} now"), pw.clone()),
+        (format!("api_key: \"{sk}\""), sk.clone()),
+        (format!("Authorization: Bearer {bearer}"), bearer.clone()),
+        (format!("token {gh} end"), gh[..14].to_string()),
+        (format!("key {akia} here"), akia.clone()),
+        (
+            format!("curl https://user:{pw}@example.invalid/x"),
+            pw.clone(),
+        ),
+        (
+            "Authorization: Basic dXNlcjpTWU5USEJBU0lD".to_string(),
+            "dXNlcjpTWU5USEJBU0lD".to_string(),
+        ),
+        (format!("tool --password {pw} --verbose"), pw.clone()),
+        (format!("tool --api-key {sk}"), sk.clone()),
+    ];
+    for (input, secret) in cases {
+        let out = history::redact(&input);
+        assert!(!out.contains(&secret), "secret leaked: {input} -> {out}");
+        assert!(out.contains("[redacted sha256:"), "no marker: {out}");
+    }
+    // Ordinary text, paths and our own session ids stay readable.
+    let plain = "scanned examples/positive-control session 0123456789abcdef0123456789abcdef ok https://example.invalid/a?b=c";
+    assert_eq!(history::redact(plain), plain);
+    let key_block = "-----BEGIN PRIVATE KEY-----\nMIIBsecretmaterial\n-----END PRIVATE KEY-----";
+    assert!(!history::redact(key_block).contains("secretmaterial"));
+}
+
+#[test]
+fn generic_ingest_stores_prompt_metadata_only() {
+    let project = temp_project("ingest-generic");
+    let payload = json!({
+        "session_id": "agent-session-1",
+        "agent": "generic",
+        "kind": "prompt.submitted",
+        "prompt": "please scan with password=hunter2secret"
+    });
+    let event = history::normalize_generic(&payload, false).unwrap();
+    history::ingest(&project, &event).unwrap();
+    let rows = history::timeline(&project, "agent-session-1").unwrap();
+    assert_eq!(rows.len(), 1);
+    let detail = rows[0].detail.clone().unwrap();
+    assert!(detail.starts_with("prompt_len="), "{detail}");
+    assert!(!detail.contains("hunter2secret"));
+
+    // Opt-in raw recording is the only way the body lands.
+    let event = history::normalize_generic(&payload, true).unwrap();
+    history::ingest(&project, &event).unwrap();
+    let rows = history::timeline(&project, "agent-session-1").unwrap();
+    assert!(rows[1].detail.clone().unwrap().contains("please scan"));
+}
+
+#[test]
+fn codex_hook_session_is_recorded_and_searchable() {
+    let project = temp_project("ingest-codex");
+    let payloads = [
+        json!({"hook_event_name": "SessionStart", "session_id": "cx-1",
+               "source": "startup", "cwd": "/work"}),
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "cx-1",
+               "prompt": format!("fix the finding, token=abc{}secret", 123)}),
+        json!({"hook_event_name": "PreToolUse", "session_id": "cx-1",
+               "tool_name": "Bash",
+               "tool_input": {"command": "seccheck run --target . # password=hunter2secret"}}),
+        json!({"hook_event_name": "PostToolUse", "session_id": "cx-1",
+               "tool_name": "Bash",
+               "tool_response": {"exit_code": 1, "stdout": "scanner failed"}}),
+        json!({"hook_event_name": "SessionEnd", "session_id": "cx-1"}),
+    ];
+    for p in &payloads {
+        let event = history::normalize_codex(p, false).unwrap();
+        history::ingest(&project, &event).unwrap();
+    }
+    let rows = history::timeline(&project, "cx-1").unwrap();
+    let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["session.started", "prompt.submitted", "action.started",
+         "action.result", "session.ended"]
+    );
+    let all_detail: String = rows
+        .iter()
+        .filter_map(|r| r.detail.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!all_detail.contains("hunter2secret"), "{all_detail}");
+    assert!(!all_detail.contains("abc123secret"), "{all_detail}");
+    // The failed agent action is searchable next to scanner actions.
+    let found = history::actions(&project, Some("Bash"), Some("error"), 10).unwrap();
+    assert_eq!(found.len(), 1);
+    let sessions = history::sessions(&project, 10).unwrap();
+    assert_eq!(sessions[0].command, "agent");
+    assert_eq!(sessions[0].profile.as_deref(), Some("codex"));
+}
+
+#[test]
+fn codex_hooks_merge_without_clobbering() {
+    let project = temp_project("hooks-codex");
+    let codex_dir = project.join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("hooks.json"),
+        r#"{"hooks": {"PreToolUse": [{"matcher": "Read",
+            "hooks": [{"type": "command", "command": "user-command"}]}]}}"#,
+    )
+    .unwrap();
+    let binary = PathBuf::from("/opt/secute/seccheck");
+    let path = history::hooks_codex(&project, &binary).unwrap();
+    // Idempotent: a second run adds nothing.
+    history::hooks_codex(&project, &binary).unwrap();
+    let root: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let pre = root["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2, "user entry preserved, ours added once");
+    assert_eq!(pre[0]["hooks"][0]["command"], "user-command");
+    for event in history::CODEX_HOOK_EVENTS {
+        let entries = root["hooks"][event].as_array().unwrap();
+        assert!(entries.iter().any(|e| {
+            e["hooks"][0]["command"]
+                .as_str()
+                .map(|c| c.contains("ingest --format codex"))
+                .unwrap_or(false)
+        }), "missing ingest hook for {event}");
+    }
+}
