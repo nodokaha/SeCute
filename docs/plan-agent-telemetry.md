@@ -128,6 +128,9 @@ bundled SQLite の追加はビルド時間とバイナリサイズの
    繰り返し失敗の集計レポート（ツール別エラー率、
    同一 reason の coverage gap の再発）、
    「決定的ツール化の候補」を出すための検索例を文書化する。
+   （試作実装済み：`history scope create|list`（manifest
+   ハッシュ付き凍結）と `history report [--scope <name>]`。
+   検索例は skills/secute の手順に記載）
 
 各 Phase は独立に止められる。Phase 1 だけでも、
 「report は正しいのに全体が見えない」問題には答えられる。

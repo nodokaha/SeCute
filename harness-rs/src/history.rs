@@ -1015,3 +1015,357 @@ pub fn hooks_codex(project: &Path, binary: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path)
 }
+
+// ----------------------------------------------------------------
+// Phase 3: scope freeze and repeated-failure aggregation
+// (docs/plan-agent-telemetry.md).
+//
+// A scope freezes the set of sessions a review is based on,
+// with a manifest hash over the session ids and the event
+// watermark, so the reviewer's own later sessions do not mix
+// into the evidence. The report aggregates what single reports
+// cannot show: per-tool error rates, recurring coverage gaps
+// with their reasons, and repeated identical failures — the
+// raw material for promoting a repeated manual step into a
+// deterministic tool.
+
+fn ensure_scopes_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scopes (
+            name TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            manifest_sha256 TEXT NOT NULL,
+            session_ids TEXT NOT NULL,
+            max_event_id INTEGER NOT NULL
+        );",
+    )
+    .map_err(|e| format!("cannot create scopes table: {e}"))
+}
+
+#[derive(Debug)]
+pub struct ScopeRow {
+    pub name: String,
+    pub created_at: String,
+    pub manifest_sha256: String,
+    pub sessions: usize,
+    pub max_event_id: i64,
+}
+
+/// Freeze the named sessions (or all recorded sessions when
+/// `session_prefixes` is empty) as a review scope. The manifest
+/// hash covers the sorted session ids and the event watermark;
+/// sessions recorded afterwards are outside the scope even
+/// though they share the store.
+pub fn scope_create(
+    project: &Path,
+    name: &str,
+    session_prefixes: &[String],
+) -> Result<ScopeRow, String> {
+    let db = init(project)?;
+    let mut conn = open_conn(&db)?;
+    ensure_scopes_table(&conn)?;
+    let now = crate::now_iso_seconds();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("cannot start transaction: {e}"))?;
+    let mut ids: Vec<String> = Vec::new();
+    if session_prefixes.is_empty() {
+        let mut stmt = tx
+            .prepare("SELECT session_id FROM sessions ORDER BY session_id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            ids.push(r.map_err(|e| e.to_string())?);
+        }
+    } else {
+        for prefix in session_prefixes {
+            let mut stmt = tx
+                .prepare("SELECT session_id FROM sessions WHERE session_id LIKE ?1 || '%'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![prefix], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            let matched: Vec<String> = rows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            if matched.is_empty() {
+                return Err(format!("no session matches prefix {prefix}"));
+            }
+            ids.extend(matched);
+        }
+        ids.sort();
+        ids.dedup();
+    }
+    if ids.is_empty() {
+        return Err("no sessions recorded yet; nothing to freeze".into());
+    }
+    let max_event_id: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(event_id), 0) FROM events",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let manifest = sha256_hex(format!("{}\n{}", ids.join("\n"), max_event_id).as_bytes());
+    tx.execute(
+        "INSERT INTO scopes (name, created_at, manifest_sha256, session_ids, max_event_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(name) DO UPDATE SET created_at=?2, manifest_sha256=?3,
+             session_ids=?4, max_event_id=?5",
+        params![
+            name,
+            now,
+            manifest,
+            serde_json::to_string(&ids).unwrap_or_default(),
+            max_event_id
+        ],
+    )
+    .map_err(|e| format!("cannot record scope: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("cannot commit history: {e}"))?;
+    Ok(ScopeRow {
+        name: name.to_string(),
+        created_at: now,
+        manifest_sha256: manifest,
+        sessions: ids.len(),
+        max_event_id,
+    })
+}
+
+pub fn scope_list(project: &Path) -> Result<Vec<ScopeRow>, String> {
+    let conn = open_existing(project)?;
+    ensure_scopes_table(&conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, created_at, manifest_sha256, session_ids, max_event_id
+             FROM scopes ORDER BY created_at, name",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            let ids: String = r.get(3)?;
+            Ok(ScopeRow {
+                name: r.get(0)?,
+                created_at: r.get(1)?,
+                manifest_sha256: r.get(2)?,
+                sessions: serde_json::from_str::<Vec<String>>(&ids)
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+                max_event_id: r.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+fn scope_session_ids(conn: &Connection, name: &str) -> Result<Vec<String>, String> {
+    ensure_scopes_table(conn)?;
+    let ids: String = conn
+        .query_row(
+            "SELECT session_ids FROM scopes WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .map_err(|_| format!("no scope named {name}"))?;
+    serde_json::from_str(&ids).map_err(|e| e.to_string())
+}
+
+/// Aggregate report over all sessions, or one frozen scope.
+/// Returns human-readable lines; counts are exact, and an empty
+/// section says so instead of implying health.
+pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String> {
+    let conn = open_existing(project)?;
+    let (filter, scope_note) = match scope {
+        Some(name) => {
+            let ids = scope_session_ids(&conn, name)?;
+            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            (
+                format!("AND session_id IN ({placeholders})"),
+                format!("scope {name} ({} sessions)", ids.len()),
+            )
+        }
+        None => (String::new(), "all recorded sessions".to_string()),
+    };
+    let ids: Vec<String> = match scope {
+        Some(name) => scope_session_ids(&conn, name)?,
+        None => Vec::new(),
+    };
+    let params_dyn: Vec<&dyn rusqlite::ToSql> =
+        ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+
+    let mut lines = vec![format!("history report: {scope_note}")];
+
+    // Per-tool outcomes.
+    lines.push("tool outcomes (action.result):".into());
+    {
+        let sql = format!(
+            "SELECT tool, status, COUNT(*) FROM events
+             WHERE kind = 'action.result' {filter}
+             GROUP BY tool, status ORDER BY tool, status"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_dyn.as_slice(), |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut by_tool: Vec<(String, Vec<(String, i64)>)> = Vec::new();
+        for row in rows {
+            let (tool, status, count) = row.map_err(|e| e.to_string())?;
+            let tool = tool.unwrap_or_else(|| "-".into());
+            let status = status.unwrap_or_else(|| "unknown".into());
+            match by_tool.iter_mut().find(|(t, _)| *t == tool) {
+                Some((_, v)) => v.push((status, count)),
+                None => by_tool.push((tool, vec![(status, count)])),
+            }
+        }
+        if by_tool.is_empty() {
+            lines.push("  (no actions recorded)".into());
+        }
+        for (tool, statuses) in by_tool {
+            let total: i64 = statuses.iter().map(|(_, c)| c).sum();
+            let bad: i64 = statuses
+                .iter()
+                .filter(|(s, _)| s == "error" || s == "timeout" || s == "invalid")
+                .map(|(_, c)| c)
+                .sum();
+            let detail = statuses
+                .iter()
+                .map(|(s, c)| format!("{s}={c}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!(
+                "  {tool}: total={total} error_rate={:.0}% ({detail})",
+                if total > 0 {
+                    bad as f64 * 100.0 / total as f64
+                } else {
+                    0.0
+                }
+            ));
+        }
+    }
+
+    // Recurring coverage gaps, reason attached.
+    lines.push("recurring coverage gaps:".into());
+    {
+        let sql = format!(
+            "SELECT tool, status, detail, COUNT(*) FROM events
+             WHERE kind = 'coverage' AND status != 'scanned' {filter}
+             GROUP BY tool, status, detail
+             ORDER BY COUNT(*) DESC, tool LIMIT 20"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_dyn.as_slice(), |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut any = false;
+        for row in rows {
+            let (tool, status, detail, count) = row.map_err(|e| e.to_string())?;
+            any = true;
+            lines.push(format!(
+                "  x{count} {} [{}] {}",
+                tool.unwrap_or_else(|| "-".into()),
+                status.unwrap_or_else(|| "unknown".into()),
+                detail.unwrap_or_default()
+            ));
+        }
+        if !any {
+            lines.push("  (none recorded)".into());
+        }
+    }
+
+    // Repeated identical failures: same tool, same detail.
+    lines.push("repeated failures (same tool and detail, 2+ times):".into());
+    {
+        let sql = format!(
+            "SELECT tool, status, detail, COUNT(*) FROM events
+             WHERE kind = 'action.result'
+               AND status IN ('error', 'timeout', 'invalid') {filter}
+             GROUP BY tool, status, detail
+             HAVING COUNT(*) >= 2
+             ORDER BY COUNT(*) DESC, tool LIMIT 20"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_dyn.as_slice(), |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut any = false;
+        for row in rows {
+            let (tool, status, detail, count) = row.map_err(|e| e.to_string())?;
+            any = true;
+            lines.push(format!(
+                "  x{count} {} [{}] {}",
+                tool.unwrap_or_else(|| "-".into()),
+                status.unwrap_or_else(|| "unknown".into()),
+                truncate(&detail.unwrap_or_default(), 160)
+            ));
+        }
+        if !any {
+            lines.push("  (none recorded)".into());
+        }
+    }
+
+    // Deterministic-tool candidates: agent tool calls repeated
+    // verbatim across sessions.
+    lines.push("repeated agent tool calls (deterministic-tool candidates):".into());
+    {
+        let sql = format!(
+            "SELECT tool, detail, COUNT(*), COUNT(DISTINCT session_id) FROM events
+             WHERE kind = 'action.started' {filter}
+             GROUP BY tool, detail
+             HAVING COUNT(*) >= 3
+             ORDER BY COUNT(*) DESC LIMIT 20"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_dyn.as_slice(), |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut any = false;
+        for row in rows {
+            let (tool, detail, count, sessions) = row.map_err(|e| e.to_string())?;
+            any = true;
+            lines.push(format!(
+                "  x{count} in {sessions} session(s) {} {}",
+                tool.unwrap_or_else(|| "-".into()),
+                truncate(&detail.unwrap_or_default(), 160)
+            ));
+        }
+        if !any {
+            lines.push("  (none recorded)".into());
+        }
+    }
+
+    lines.push(
+        "note: counts cover recorded executions and hook-reported agent \
+         events only; absence is not proof nothing happened"
+            .into(),
+    );
+    Ok(lines)
+}

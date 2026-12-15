@@ -271,3 +271,73 @@ fn codex_hooks_merge_without_clobbering() {
         }), "missing ingest hook for {event}");
     }
 }
+
+// ----------------------------------------------------------------
+// Phase 3: scope freeze and aggregate report.
+
+#[test]
+fn scope_freezes_sessions_against_later_ones() {
+    let project = temp_project("scope");
+    let target = project.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let report_path = project.join("report.json");
+    std::fs::write(&report_path, "{}").unwrap();
+    history::record_report(
+        &project, "run", Some("full"), &target,
+        &report("error", "db download failed"), &report_path,
+    )
+    .unwrap();
+    let scope = history::scope_create(&project, "review-1", &[]).unwrap();
+    assert_eq!(scope.sessions, 1);
+    assert_eq!(scope.manifest_sha256.len(), 64);
+
+    // A later session (the reviewer's own) stays outside.
+    history::record_report(
+        &project, "run", Some("full"), &target,
+        &report("error", "db download failed"), &report_path,
+    )
+    .unwrap();
+    let scoped = history::report(&project, Some("review-1")).unwrap().join("\n");
+    assert!(scoped.contains("osv-scanner: total=1 error_rate=100%"), "{scoped}");
+    let all = history::report(&project, None).unwrap().join("\n");
+    assert!(all.contains("osv-scanner: total=2 error_rate=100%"), "{all}");
+    // The repeated identical failure surfaces only in the full view.
+    assert!(all.contains("x2 osv-scanner [error]"), "{all}");
+    assert!(scoped.contains("repeated failures"), "{scoped}");
+
+    let scopes = history::scope_list(&project).unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].name, "review-1");
+    assert!(history::report(&project, Some("nope")).is_err());
+}
+
+#[test]
+fn report_surfaces_coverage_gaps_and_repeated_agent_calls() {
+    let project = temp_project("report");
+    let target = project.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let report_path = project.join("report.json");
+    std::fs::write(&report_path, "{}").unwrap();
+    for _ in 0..2 {
+        history::record_report(
+            &project, "run", Some("full"), &target,
+            &report("passed", ""), &report_path,
+        )
+        .unwrap();
+    }
+    for i in 0..3 {
+        let payload = json!({
+            "session_id": format!("agent-{i}"),
+            "kind": "action.started",
+            "tool": "Bash",
+            "detail": "{\"command\":\"seccheck run --target .\"}"
+        });
+        let event = history::normalize_generic(&payload, false).unwrap();
+        history::ingest(&project, &event).unwrap();
+    }
+    let text = history::report(&project, None).unwrap().join("\n");
+    assert!(text.contains("x2 cargo [partial]"), "{text}");
+    assert!(text.contains("no lockfile"), "{text}");
+    assert!(text.contains("x3 in 3 session(s) Bash"), "{text}");
+    assert!(text.contains("absence is not proof"), "{text}");
+}
