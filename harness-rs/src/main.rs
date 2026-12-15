@@ -150,6 +150,20 @@ enum HistoryCmd {
         /// Agent to configure (codex)
         agent: String,
     },
+    /// Freeze a review scope: the set of sessions evidence is
+    /// based on, with a manifest hash. Later sessions stay out.
+    Scope {
+        #[command(subcommand)]
+        cmd: ScopeCmd,
+    },
+    /// Aggregate report: per-tool error rates, recurring
+    /// coverage gaps, repeated failures, and repeated agent
+    /// tool calls (deterministic-tool candidates)
+    Report {
+        /// Limit the report to a frozen scope
+        #[arg(long)]
+        scope: Option<String>,
+    },
     /// Delete recorded sessions by id prefix or start date
     Purge {
         /// Delete sessions started before this ISO date/datetime
@@ -159,6 +173,19 @@ enum HistoryCmd {
         #[arg(long)]
         session: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ScopeCmd {
+    /// Freeze sessions as a named scope (default: all recorded)
+    Create {
+        name: String,
+        /// Session id prefixes to include (repeatable)
+        #[arg(long)]
+        session: Vec<String>,
+    },
+    /// List frozen scopes
+    List,
 }
 
 fn abspath(p: &str) -> PathBuf {
@@ -295,6 +322,33 @@ fn run_history_cli(project_raw: &str, cmd: &HistoryCmd) -> ! {
                      hooks (/hooks), and configuration alone is not proof \
                      of recording (see `history doctor`)"
                 );
+            }
+            HistoryCmd::Scope { cmd } => match cmd {
+                ScopeCmd::Create { name, session } => {
+                    let scope = h::history::scope_create(&project, name, session)?;
+                    println!(
+                        "scope {}: {} session(s), manifest sha256:{}",
+                        scope.name,
+                        scope.sessions,
+                        &scope.manifest_sha256[..16]
+                    );
+                }
+                ScopeCmd::List => {
+                    for scope in h::history::scope_list(&project)? {
+                        println!(
+                            "{}  {}  sessions={}  manifest sha256:{}",
+                            scope.name,
+                            scope.created_at,
+                            scope.sessions,
+                            &scope.manifest_sha256[..16]
+                        );
+                    }
+                }
+            },
+            HistoryCmd::Report { scope } => {
+                for line in h::history::report(&project, scope.as_deref())? {
+                    println!("{line}");
+                }
             }
             HistoryCmd::Purge { before, session } => {
                 if before.is_none() && session.is_none() {

@@ -58,6 +58,15 @@ and say what was already tried. Prompt bodies are stored as
 length+hash and secret-looking values are redacted by default;
 do not pass `--record-raw` unless the operator asked for it.
 
+For reviews and improvement loops, freeze the evidence first
+with `seccheck history scope create <name>` so your own review
+session does not mix into what you are judging, then read
+`seccheck history report --scope <name>`: per-tool error rates,
+recurring coverage gaps with reasons, repeated identical
+failures, and agent tool calls repeated verbatim (candidates
+for promotion into a deterministic tool). Cite the scope name
+and manifest hash when a conclusion rests on the history.
+
 ## Drafting a report
 
 - Use `templates/report.md`. Fill it from the tracker item fields

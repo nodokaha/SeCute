@@ -79,6 +79,10 @@ seccheck history actions --status error   # 失敗したツール実行を横断
 seccheck history timeline <session-id>    # 1回の実行の内訳
 seccheck history doctor                   # ストアの整合性・権限・gitignore 確認
 seccheck history purge --before 2026-01-01
+seccheck history scope create review-1    # レビュー対象セッション集合を凍結
+seccheck history report --scope review-1  # ツール別エラー率・再発する
+                                          # カバレッジ欠落・繰り返し失敗・
+                                          # 決定的ツール化候補の集計
 ```
 
 記録を止める場合は各コマンドの `--no-history` か
