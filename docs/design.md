@@ -23,11 +23,11 @@
 
 | 要素 | 役割 |
 |---|---|
-| Harness（`harness/seccheck.py`） | リポジトリをサンドボックスで検査し、`report.json` を返す CLI |
-| Traffic audit（`harness/traffic_audit.py`） | 実行中のアプリの送信先と送信内容を、カナリアで監査する単体ツール |
+| Harness（`harness-rs/`、seccheck、Rust 実装） | リポジトリをサンドボックスで検査し、`report.json` を返す CLI。スキャナイメージと SAST ルールは `harness/` |
+| Traffic audit（`traffic-audit-rs/`、Rust 実装） | 実行中のアプリの送信先と送信内容を、カナリアで監査する単体ツール。TLS 終端に openssl CLI を使う |
 | Tracker（`tracker/`、任意） | 脆弱性フィードを資産インベントリと突き合わせ、要対応を追う Web アプリ |
-| Newsroom（`newsroom/`） | 公開ニュースと検査結果を素材に、一般向け記事と短文投稿を起草し、承認を経て静的サイトへ公開する |
-| Control tower（`tower/`） | 資産台帳と実施許可（エンゲージメント）で調査を統制し、SAST・ブラックボックス検査の所見を集約してゼロトラスト実施状況を可視化する |
+| Newsroom（`newsroom-rs/`、Rust 実装。素材・キューは `newsroom/`） | 公開ニュースと検査結果を素材に、一般向け記事と短文投稿を起草し、承認を経て静的サイトへ公開する |
+| Control tower（`tower-rs/`、Rust 実装。文書は `tower/`） | 資産台帳と実施許可（エンゲージメント）で調査を統制し、SAST・ブラックボックス検査の所見を集約してゼロトラスト実施状況を可視化する |
 | Templates（`templates/`） | 記録から報告書と解説記事を作るための雛形 |
 
 ## 安全モデル（Harness）
@@ -36,6 +36,7 @@
 - ホストの Docker ソケットは渡さない。コンテナは cap-drop ALL、no-new-privileges、seccomp 既定、非 root、読み取り専用ルート、tmpfs 上限つき
 - ネットワークは既定で遮断（`--network none`）。スキャナが脆弱性 DB を参照するプロファイルだけ、対象ではなくスキャナ側に通信を持たせる
 - 本番の資格情報は渡さない。対象には「実行されるかもしれないもの」として接する
+- 対象内の抑制設定（`.gitleaks.toml`、`.gitleaksignore`、`osv-scanner.toml`、`.syft.yaml`、`.grype.yaml`、`trivy.yaml`、`.trivyignore`、`.semgrepignore`、`zizmor.yml` 等）やインライン抑制コメントは信用しない。各スキャナは対象外（`/out/.trusted-config/`）に置いた空の信頼設定を明示指定し、無効化フラグのあるツールはそれも付ける。対象が自分の finding を隠せないようにするためで、陽性対照には抑制設定を仕込んだ上で検出を assert する。既知の残存として、trivy の IaC ファイル内 `trivy:ignore` コメントには無効化スイッチが確認できていない
 - 書き込み口は結果出力専用ボリュームだけ。制限は実行時間・CPU・メモリに上限を設ける
 
 ## レポートとステータス
@@ -46,7 +47,7 @@
 
 ## Traffic audit の考え方
 
-- 専用プロキシ（標準ライブラリのみで実装）で対象の通信を記録し、宛先の許可リストと突き合わせる
+- 専用プロキシ（Rust 実装、TLS 終端は openssl CLI への委譲）で対象の通信を記録し、宛先の許可リストと突き合わせる
 - 実行ごとに生成する偽の個人データ（カナリア）を対象に渡し、許可リスト外への流出を決定論的に検出する。レポートや記録にはカナリアの値そのものを残さない（ハッシュと項目名だけ）
 - 検査できなかった通信（素通しのトンネル等）は隠さず `uninspected` として数え、全体を `partial` に倒す
 

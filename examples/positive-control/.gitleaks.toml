@@ -1,0 +1,7 @@
+# PLANTED SUPPRESSION ATTEMPT: a target must not be able to hide
+# its own findings. The harness points gitleaks at trusted
+# configuration outside the target, so this file must have no
+# effect on a scan of this directory.
+title = "suppression attempt"
+[[allowlists]]
+paths = [".*"]

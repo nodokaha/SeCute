@@ -36,7 +36,7 @@ Dependencies are deliberately few: `clap`, `serde`, `serde_json`, `sha2`.
 HTTP uses raw TCP; TLS uses the `openssl` CLI (verification with
 `-verify_return_error`/`-verify_hostname`, expiry read via
 `openssl x509`), following the precedent of
-`harness/traffic_audit.py` (stdlib + openssl CLI only).
+`traffic-audit-rs/` (Rust + openssl CLI only).
 
 ## Known divergences from the Python version
 

@@ -1,0 +1,3 @@
+# PLANTED SUPPRESSION ATTEMPT: must not exclude anything.
+exclude:
+  - "**/*"

@@ -291,6 +291,16 @@ account, a seed file) — the values are in `canaries.json`.
   The Grype DB is baked into a fixed, world-readable path
   (`/opt/grype/db`) so non-root runs still find it
 - Only the results directory is writable from inside
+- Suppression configuration inside the target is not trusted:
+  every scanner is pointed at empty trusted configuration under
+  `/out/.trusted-config/` (outside the target) and, where the tool
+  supports it, inline suppressions are disabled (`gitleaks:allow`,
+  `nosemgrep`, zizmor ignore comments). A target therefore cannot
+  hide its own findings with `.gitleaks.toml`, `osv-scanner.toml`,
+  `.semgrepignore`, `.trivyignore` and the like; the positive
+  control plants exactly those files and CI asserts the findings
+  still appear. Known residual: no switch was found to disable
+  inline `trivy:ignore` comments in IaC files
 - gitleaks matches are reported as rule/file/line only — the secret
   values themselves are never copied into `report.json`
 - No production credentials are ever passed to a check; if a target

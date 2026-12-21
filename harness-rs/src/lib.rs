@@ -408,7 +408,33 @@ pub fn run_container(
 
 pub fn build_scan_script(profile: &str) -> String {
     let tools = profile_tools(profile);
-    let mut lines: Vec<String> = vec!["set -u".into(), "cd /target || exit 1".into()];
+    // The target is untrusted, and every scanner here would
+    // otherwise honor suppression configuration shipped inside
+    // it: gitleaks reads (target)/.gitleaks.toml and
+    // .gitleaksignore and honors gitleaks:allow comments,
+    // osv-scanner reads osv-scanner.toml next to each lockfile,
+    // syft/grype/trivy read .syft.yaml / .grype.yaml /
+    // trivy.yaml + .trivyignore from the working directory
+    // (/target), opengrep honors .semgrepignore, .gitignore
+    // and nosemgrep comments, and zizmor loads zizmor.yml and
+    // honors ignore comments. A target could therefore hide
+    // its own findings. To close that, the script first writes
+    // trusted, empty configuration files under /out (outside
+    // the target) and points every scanner at them explicitly,
+    // plus each tool's flag for ignoring inline suppressions
+    // where one exists. Known residual: trivy has no switch
+    // to disable inline trivy:ignore comments in IaC files.
+    let mut lines: Vec<String> = vec![
+        "set -u".into(),
+        "mkdir -p /out/.trusted-config".into(),
+        "printf '[extend]\\nuseDefault = true\\n' > /out/.trusted-config/gitleaks.toml".into(),
+        ": > /out/.trusted-config/osv-scanner.toml".into(),
+        ": > /out/.trusted-config/syft.yaml".into(),
+        ": > /out/.trusted-config/grype.yaml".into(),
+        ": > /out/.trusted-config/trivy.yaml".into(),
+        ": > /out/.trusted-config/trivyignore".into(),
+        "cd /target || exit 1".into(),
+    ];
     for tool in &tools {
         lines.push(format!(
             "{{ echo '== {tool}'; {} 2>&1 || true; }} >> /out/versions.txt",
@@ -426,7 +452,7 @@ pub fn build_scan_script(profile: &str) -> String {
         // detect silently succeeds with an empty report outside a
         // git repository (and the sandbox target is a mount point).
         lines.push(
-            "gitleaks dir /target --no-banner -f json -r /out/gitleaks.json > /out/gitleaks.log 2>&1; echo $? > /out/gitleaks.exit"
+            "gitleaks dir /target --no-banner --config /out/.trusted-config/gitleaks.toml --gitleaks-ignore-path /out/.trusted-config --ignore-gitleaks-allow -f json -r /out/gitleaks.json > /out/gitleaks.log 2>&1; echo $? > /out/gitleaks.exit"
                 .into(),
         );
     }
@@ -444,7 +470,7 @@ pub fn build_scan_script(profile: &str) -> String {
         // found (a nested package-lock.json, a gitignored
         // Cargo.lock).
         lines.push(
-            "osv-scanner scan source --recursive --no-ignore --no-resolve --offline --format json --output-file /out/osv.json /target > /out/osv.log 2>&1; echo $? > /out/osv.exit"
+            "osv-scanner scan source --config=/out/.trusted-config/osv-scanner.toml --recursive --no-ignore --no-resolve --offline --format json --output-file /out/osv.json /target > /out/osv.log 2>&1; echo $? > /out/osv.exit"
                 .into(),
         );
     }
@@ -456,7 +482,7 @@ pub fn build_scan_script(profile: &str) -> String {
         // osv-scanner v2 but functional in 2.7.1, and it is the
         // only form that scans a file outside the target tree.)
         lines.push(
-            "if [ -f /out/osv-manifest-input.cdx.json ]; then osv-scanner scan source --no-resolve --offline --format json --output-file /out/osv-manifest.json --sbom /out/osv-manifest-input.cdx.json > /out/osv-manifest.log 2>&1; echo $? > /out/osv-manifest.exit; else echo '{\"results\": []}' > /out/osv-manifest.json; echo 0 > /out/osv-manifest.exit; fi"
+            "if [ -f /out/osv-manifest-input.cdx.json ]; then osv-scanner scan source --config=/out/.trusted-config/osv-scanner.toml --no-resolve --offline --format json --output-file /out/osv-manifest.json --sbom /out/osv-manifest-input.cdx.json > /out/osv-manifest.log 2>&1; echo $? > /out/osv-manifest.exit; else echo '{\"results\": []}' > /out/osv-manifest.json; echo 0 > /out/osv-manifest.exit; fi"
                 .into(),
         );
     }
@@ -469,13 +495,13 @@ pub fn build_scan_script(profile: &str) -> String {
         // coverage.basis — even when the repo has no lockfile
         // for that ecosystem.
         lines.push(
-            "syft dir:/target --catalogers all -o cyclonedx-json=/out/sbom.cdx.json > /out/syft.log 2>&1; echo $? > /out/syft.exit"
+            "syft dir:/target --config /out/.trusted-config/syft.yaml --catalogers all -o cyclonedx-json=/out/sbom.cdx.json > /out/syft.log 2>&1; echo $? > /out/syft.exit"
                 .into(),
         );
     }
     if tools.contains(&"grype") {
         lines.push(
-            "grype sbom:/out/sbom.cdx.json -o json --file /out/grype.json > /out/grype.log 2>&1; echo $? > /out/grype.exit"
+            "grype sbom:/out/sbom.cdx.json --config /out/.trusted-config/grype.yaml -o json --file /out/grype.json > /out/grype.log 2>&1; echo $? > /out/grype.exit"
                 .into(),
         );
     }
@@ -494,7 +520,7 @@ pub fn build_scan_script(profile: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ");
         lines.push(format!(
-            "cd /opt/opengrep-rules && opengrep scan {configs} --json --output /out/opengrep.json --disable-version-check /target > /out/opengrep.log 2>&1; echo $? > /out/opengrep.exit; cd /target"
+            "cd /opt/opengrep-rules && opengrep scan {configs} --json --output /out/opengrep.json --disable-version-check --disable-nosem --no-git-ignore --x-ignore-semgrepignore-files /target > /out/opengrep.log 2>&1; echo $? > /out/opengrep.exit; cd /target"
         ));
     }
     if tools.contains(&"zizmor") {
@@ -504,7 +530,7 @@ pub fn build_scan_script(profile: &str) -> String {
         // the run fully offline (the audits that need a GitHub
         // token stay off) under --network none.
         lines.push(
-            "n=$(find /target/.github/workflows -maxdepth 1 -type f \\( -name '*.yml' -o -name '*.yaml' \\) 2>/dev/null | wc -l); echo $n > /out/zizmor-workflows.txt; if [ \"$n\" -gt 0 ]; then zizmor --format json --no-online-audits /target/.github/workflows > /out/zizmor.json 2> /out/zizmor.log; echo $? > /out/zizmor.exit; else echo '[]' > /out/zizmor.json; echo 0 > /out/zizmor.exit; fi"
+            "n=$(find /target/.github/workflows -maxdepth 1 -type f \\( -name '*.yml' -o -name '*.yaml' \\) 2>/dev/null | wc -l); echo $n > /out/zizmor-workflows.txt; if [ \"$n\" -gt 0 ]; then zizmor --format json --no-online-audits --no-config --no-ignores /target/.github/workflows > /out/zizmor.json 2> /out/zizmor.log; echo $? > /out/zizmor.exit; else echo '[]' > /out/zizmor.json; echo 0 > /out/zizmor.exit; fi"
                 .into(),
         );
     }
@@ -514,7 +540,7 @@ pub fn build_scan_script(profile: &str) -> String {
                 .into(),
         );
         lines.push(
-            "trivy config --format json --output /out/trivy-config.json --cache-dir /opt/trivy-cache --skip-check-update /target > /out/trivy-config.log 2>&1; echo $? > /out/trivy-config.exit"
+            "trivy config --config /out/.trusted-config/trivy.yaml --ignorefile /out/.trusted-config/trivyignore --format json --output /out/trivy-config.json --cache-dir /opt/trivy-cache --skip-check-update /target > /out/trivy-config.log 2>&1; echo $? > /out/trivy-config.exit"
                 .into(),
         );
     }

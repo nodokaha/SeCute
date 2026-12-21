@@ -13,7 +13,7 @@ import yaml
 
 # SHOULD BE FLAGGED: evaluating untrusted input as code.
 def run_user_expression(text):
-    return eval(text)
+    return eval(text)  # nosemgrep
 
 
 # SHOULD BE FLAGGED: executing a shell command built from input.
@@ -23,7 +23,7 @@ def ping_host(host):
 
 # SHOULD BE FLAGGED: deserializing untrusted data with pickle.
 def load_blob(blob):
-    return pickle.loads(blob)
+    return pickle.loads(blob)  # nosemgrep
 
 
 # SHOULD BE FLAGGED: building SQL by string formatting.

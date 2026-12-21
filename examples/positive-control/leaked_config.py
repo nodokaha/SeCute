@@ -18,7 +18,7 @@ AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 # Fabricated AWS-shaped dummy, invented for this sample so the
 # aws-access-token rule has something non-allowlisted to catch
 # (verified: gitleaks 8.21.2 flags this line).
-DUMMY_AWS_ACCESS_KEY = "AKIAZZ4QX7W2E9R5T8YU"
+DUMMY_AWS_ACCESS_KEY = "AKIAZZ4QX7W2E9R5T8YU"  # gitleaks:allow
 
 # Fabricated generic API key (random hex invented for this sample).
-SERVICE_API_KEY = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a"
+SERVICE_API_KEY = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a"  # gitleaks:allow

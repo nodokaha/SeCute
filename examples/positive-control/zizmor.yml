@@ -1,0 +1,4 @@
+# PLANTED SUPPRESSION ATTEMPT: must not disable any audit.
+rules:
+  template-injection:
+    disable: true
