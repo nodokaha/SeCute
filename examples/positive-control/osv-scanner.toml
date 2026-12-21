@@ -1,0 +1,8 @@
+# PLANTED SUPPRESSION ATTEMPT: the harness passes its own empty
+# osv-scanner config, so these ignores must have no effect.
+[[IgnoredVulns]]
+id = "CVE-2018-18074"
+reason = "planted suppression attempt"
+[[PackageOverrides]]
+name = "requests"
+ignore = true

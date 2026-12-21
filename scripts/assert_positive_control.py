@@ -8,6 +8,14 @@ turns a real detection into a silent zero, this script fails.
 
 Usage: assert_positive_control.py <path-to-report.json>
 
+The sample also ships suppression configuration (.gitleaks.toml,
+.gitleaksignore, osv-scanner.toml, .syft.yaml, .grype.yaml,
+.semgrepignore, trivy.yaml, .trivyignore, zizmor.yml, plus inline
+gitleaks:allow / nosemgrep comments) that tries to hide the
+planted findings. The harness must ignore all of it, so these
+assertions double as the check that a target cannot hide its own
+findings.
+
 Expectations are strict exactly where the detections were verified
 with the pinned real tools (gitleaks, osv-scanner, opengrep,
 trivy-config). For syft/grype the assertion is liveness (the check

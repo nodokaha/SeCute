@@ -1,0 +1,4 @@
+# PLANTED SUPPRESSION ATTEMPT: must not change the scan.
+scan:
+  skip-dirs:
+    - "."

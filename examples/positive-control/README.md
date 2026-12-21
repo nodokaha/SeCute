@@ -23,38 +23,55 @@
 
 CVE の一覧は脆弱性 DB の版によって増減します。表は代表例で、「このパッケージへの finding が 1 件以上あること」が合格条件です。スキャナの版によっては、ドキュメント例示のキーを意図的に除外（allowlist）している場合があります。その場合は他の仕込みで判定してください。
 
+## 抑制設定の仕込み（隠そうとする見本）
+
+対象は信用できない前提なので、対象側の設定で finding を消せてはいけません。このディレクトリには、検出を隠そうとする設定も意図的に置いてあります。どれも**効いてはいけない**もので、上表の finding が出ることが合格条件です。
+
+| ファイル | 隠そうとするもの |
+|---|---|
+| `.gitleaks.toml` / `.gitleaksignore` | gitleaks の allowlist と fingerprint 除外（`leaked_config.py` の仕込み2件） |
+| `leaked_config.py` の `gitleaks:allow` コメント | インライン抑制 |
+| `osv-scanner.toml` | `IgnoredVulns` と `PackageOverrides` による依存脆弱性の除外 |
+| `.syft.yaml` / `.grype.yaml` | SBOM 生成の除外と脆弱性の ignore |
+| `.semgrepignore`、`sast_sample.py` の `nosemgrep` コメント | SAST の対象除外とインライン抑制 |
+| `trivy.yaml` / `.trivyignore` | IaC スキャンの skip と check 除外（AVD-AWS-0107 / AVD-AWS-0092） |
+| `zizmor.yml` | CI 監査ルールの無効化 |
+
+Harness は各スキャナに対象外の空の信頼設定を明示指定し、インライン抑制の無効化フラグも付けるため、これらは無効化されます。CI の scanner ジョブは `full` プロファイルでこのディレクトリをスキャンし、`scripts/assert_positive_control.py` が上表の代表 finding（gitleaks 2件、osv-scanner、opengrep の eval / pickle、trivy の2件）の検出を assert します。抑制が効いてしまえば assert が落ちます。
+
 なお、秘密鍵（PEM）の陽性対照は意図的に入れていません。ホスティング側のプッシュ保護で、正当なサンプルでも登録自体がブロックされうるためです。
 
 ## 実行方法
 
-リポジトリのルートから：
+リポジトリのルートから（seccheck は `cargo build --release --manifest-path harness-rs/Cargo.toml` でビルド済み前提）：
 
 ```bash
 docker build -f harness/Dockerfile.scanner -t secute-scanner harness
 
 # 秘密情報と依存脆弱性の両方が出るはず
-python3 harness/seccheck.py run \
+./harness-rs/target/release/seccheck run \
     --target examples/positive-control --profile repo --out results/
 
 # SBOM 経由でも依存脆弱性が出るはず
-python3 harness/seccheck.py run \
+./harness-rs/target/release/seccheck run \
     --target examples/positive-control --profile sbom --out results/
 
 # SAST では sast_sample.py の危険な書き方5種が出るはず
-python3 harness/seccheck.py run \
+./harness-rs/target/release/seccheck run \
     --target examples/positive-control --profile sast --out results/
 
 # IaC では iac_sample.tf の設定ミスが出るはず
-python3 harness/seccheck.py run \
+./harness-rs/target/release/seccheck run \
     --target examples/positive-control --profile iac --out results/
 ```
 
 合格条件：どちらの `report.json` でも全体ステータスが `complete` で、`summary.total_findings` が 1 以上、`repo` では gitleaks と osv-scanner の両方に finding があること。
 
-通信監査（traffic_audit）の陽性対照は、このディレクトリではなく組み込みデモが担います：
+通信監査（traffic-audit）の陽性対照は、このディレクトリではなく組み込みデモが担います：
 
 ```bash
-python3 harness/traffic_audit.py demo --out results/
+cargo build --release --manifest-path traffic-audit-rs/Cargo.toml
+./traffic-audit-rs/target/release/traffic-audit demo --out results/
 # tracker.example へのカナリア流出だけが finding になるはず
 ```
 

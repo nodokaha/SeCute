@@ -25,7 +25,7 @@
   （skip は Docker 統合テストで、Docker のない環境では自動で
   スキップされる設計どおり）
 - 手順4：この環境では SKIP。GitHub Actions の CI
-  （`.github/workflows/ci.yml` の scanner ジョブ）が push の
+  （`.github/workflows/ci.yaml` の scanner ジョブ）が push の
   たびに実施する。アサートスクリプト自体は、実検出を模した
   レポート（陽性）と検出ゼロのレポート（陰性）で検証済み：
   陽性は全アサート通過、陰性は11件の失敗で正しく落ちる

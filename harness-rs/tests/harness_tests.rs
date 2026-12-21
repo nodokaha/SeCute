@@ -482,6 +482,33 @@ fn sast_scan_script_includes_secute_supplemental_rules() {
 }
 
 #[test]
+fn scan_script_ignores_target_suppression_config() {
+    // The target is untrusted: no scanner may honor suppression
+    // configuration shipped inside it (.gitleaks.toml,
+    // osv-scanner.toml, .syft.yaml, .grype.yaml, trivy.yaml,
+    // .trivyignore, .semgrepignore, .gitignore, zizmor.yml) or
+    // inline suppression comments where a switch exists. Every
+    // scanner is pointed at trusted empty configuration under
+    // /out instead.
+    let full = h::build_scan_script("full");
+    assert!(full.contains("mkdir -p /out/.trusted-config"));
+    assert!(full.contains("--config /out/.trusted-config/gitleaks.toml"));
+    assert!(full.contains("--gitleaks-ignore-path /out/.trusted-config"));
+    assert!(full.contains("--ignore-gitleaks-allow"));
+    assert!(full.contains("--config=/out/.trusted-config/osv-scanner.toml"));
+    assert!(full.contains("--config /out/.trusted-config/syft.yaml"));
+    assert!(full.contains("--config /out/.trusted-config/grype.yaml"));
+    assert!(full.contains("--disable-nosem"));
+    assert!(full.contains("--no-git-ignore"));
+    assert!(full.contains("--x-ignore-semgrepignore-files"));
+    assert!(full.contains("--config /out/.trusted-config/trivy.yaml"));
+    assert!(full.contains("--ignorefile /out/.trusted-config/trivyignore"));
+    let ci = h::build_scan_script("ci");
+    assert!(ci.contains("--no-config"));
+    assert!(ci.contains("--no-ignores"));
+}
+
+#[test]
 fn secute_rules_provenance_is_read() {
     let dir = temp_dir("secuterules");
     let digest = "a".repeat(64);
@@ -661,7 +688,7 @@ fn iac_scan_script_uses_baked_checks_offline() {
     assert!(script.contains("--skip-check-update"));
     assert!(script.contains("--cache-dir /opt/trivy-cache"));
     assert!(script.contains("trivy-checks.json"));
-    assert!(!h::build_scan_script("repo").contains("trivy"));
+    assert!(!h::build_scan_script("repo").contains("trivy config"));
 }
 
 #[test]
@@ -686,14 +713,14 @@ fn gitleaks_scans_the_working_tree_not_git_history() {
 #[test]
 fn sbom_scan_script_enables_all_syft_catalogers() {
     let script = h::build_scan_script("sbom");
-    assert!(script.contains("syft dir:/target --catalogers all"));
+    assert!(script.contains("syft dir:/target --config /out/.trusted-config/syft.yaml --catalogers all"));
 }
 
 #[test]
 fn osv_scanner_v2_runs_offline_without_transitive_resolution() {
     let script = h::build_scan_script("repo");
     assert!(script.contains(
-        "osv-scanner scan source --recursive --no-ignore --no-resolve --offline"
+        "osv-scanner scan source --config=/out/.trusted-config/osv-scanner.toml --recursive --no-ignore --no-resolve --offline"
     ));
     assert!(script.contains("--sbom /out/osv-manifest-input.cdx.json"));
     // The v1 bare invocation must not survive anywhere.
