@@ -881,6 +881,15 @@ fn parse_cert_date(s: &str) -> Option<DateTime> {
 /// Returns (findings, posture) where posture maps check names to
 /// pass/fail for the zero-trust dashboard.
 pub fn check_web(asset: &Asset) -> (Vec<Finding>, BTreeMap<String, String>) {
+    check_web_gated(asset, &|_| true)
+}
+
+/// `check_web`, asking `permitted` before each request to a URL
+/// other than the asset's own. A refused check is `skipped`.
+pub fn check_web_gated(
+    asset: &Asset,
+    permitted: &dyn Fn(&str) -> bool,
+) -> (Vec<Finding>, BTreeMap<String, String>) {
     let target = &asset.target;
     let parts = parse_url(target);
     let mut findings: Vec<Finding> = Vec::new();
@@ -974,20 +983,24 @@ pub fn check_web(asset: &Asset) -> (Vec<Finding>, BTreeMap<String, String>) {
             parts.authority,
             if parts.path.is_empty() { "/".into() } else { parts.path.clone() }
         );
-        let (st2, h2, _) = http_get(&http_url);
-        let resp2 = HttpResponse { status: st2.unwrap_or(0), headers: h2, body: Vec::new() };
-        let loc = resp2.header("location").unwrap_or("");
-        if matches!(st2, Some(301 | 302 | 307 | 308)) && loc.starts_with("https://") {
-            ok!("http_redirect");
+        if permitted(&http_url) {
+            let (st2, h2, _) = http_get(&http_url);
+            let resp2 = HttpResponse { status: st2.unwrap_or(0), headers: h2, body: Vec::new() };
+            let loc = resp2.header("location").unwrap_or("");
+            if matches!(st2, Some(301 | 302 | 307 | 308)) && loc.starts_with("https://") {
+                ok!("http_redirect");
+            } else {
+                fail!(
+                    "http_redirect", "medium", "HTTP does not redirect to HTTPS",
+                    &format!(
+                        "GET {http_url} returned {} without an HTTPS redirect.",
+                        st2.map(|s| s.to_string()).unwrap_or_else(|| "None".into())
+                    ),
+                    ""
+                );
+            }
         } else {
-            fail!(
-                "http_redirect", "medium", "HTTP does not redirect to HTTPS",
-                &format!(
-                    "GET {http_url} returned {} without an HTTPS redirect.",
-                    st2.map(|s| s.to_string()).unwrap_or_else(|| "None".into())
-                ),
-                ""
-            );
+            posture.insert("http_redirect".into(), "skipped".into());
         }
     }
 
@@ -1074,11 +1087,13 @@ pub fn check_web(asset: &Asset) -> (Vec<Finding>, BTreeMap<String, String>) {
         ok!("version_disclosure");
     }
 
-    let (st3, _, _) = http_get(&format!(
+    let txt_url = format!(
         "{}://{}/.well-known/security.txt",
         parts.scheme, parts.authority
-    ));
-    if st3 == Some(200) {
+    );
+    if !permitted(&txt_url) {
+        posture.insert("security_txt".into(), "skipped".into());
+    } else if http_get(&txt_url).0 == Some(200) {
         ok!("security_txt");
     } else {
         fail!(
@@ -1105,7 +1120,11 @@ pub fn cmd_check_web(base: &Path, asset_id: &str) -> i32 {
     if require_engagement(base, asset_id, "blackbox").is_none() {
         return 2;
     }
-    let (findings, posture) = check_web(&asset);
+    let (findings, posture) = check_web_gated(&asset, &|url| {
+        roe::gate_target(base, asset_id, url, "blackbox")
+            .map_err(|reason| eprintln!("skipped {url}: {reason}"))
+            .is_ok()
+    });
     let added = add_findings(base, &findings);
     let path = store(base, "posture.json");
     let mut postures = load_map(&path);

@@ -265,3 +265,48 @@ fn evidence_pack_refuses_unselected_and_oversized() {
         assert!(evidence::collect(&[link], 100, 1000).is_err());
     }
 }
+
+#[test]
+fn unknown_keys_are_rejected() {
+    let mut v = serde_json::to_value(sample_roe()).unwrap();
+    v["blackout_window"] = json!([]);
+    assert!(serde_json::from_value::<Roe>(v).is_err());
+    let w = json!({"start": "a", "end": "b", "tz": "JST"});
+    assert!(serde_json::from_value::<TimeWindow>(w).is_err());
+}
+
+#[test]
+fn alternate_spellings_do_not_bypass_scope() {
+    let compiled = roe::compile(sample_roe()).unwrap();
+    let at = roe::parse_iso_utc("2026-12-21T01:00:00Z").unwrap();
+    let allowed = |t: &str| compiled.check("web1", t, "blackbox", at).allowed;
+    for t in [
+        "https://example.test/app/admin?a=1",
+        "https://example.test/app/%61dmin",
+        "https://example.test/app/x/../admin",
+        "https://example.test/app//admin",
+        "https://example.test:443/app/admin",
+        "https://example.test./app/admin",
+    ] {
+        assert!(!allowed(t), "{t}");
+    }
+    assert!(allowed("https://example.test:443/app/page"));
+}
+
+#[test]
+fn per_url_gate_and_broken_event_log_fail_closed() {
+    let base = temp_base("gate-log");
+    let mut roe = sample_roe();
+    roe.authorized_windows = vec![window("2000-01-01T00:00:00Z", "2999-01-01T00:00:00Z")];
+    roe.blackout_windows.clear();
+    std::fs::write(base.join(roe::CANONICAL), serde_json::to_string(&roe).unwrap()).unwrap();
+    let gate = |u: &str| roe::gate_target(&base, "web1", u, "blackbox");
+    assert!(gate("https://example.test/app").is_ok());
+    assert!(gate("https://example.test/.well-known/security.txt").is_err());
+    assert!(gate("http://example.test/app").is_err());
+
+    let log = base.join(roe::GATE_EVENTS);
+    std::fs::write(&log, "{broken").unwrap();
+    assert!(gate("https://example.test/app").is_err());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "{broken");
+}

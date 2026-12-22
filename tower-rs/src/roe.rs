@@ -34,6 +34,7 @@ pub const CANDIDATE: &str = "roe.candidate.json";
 pub const GATE_EVENTS: &str = "gate-events.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimeWindow {
     /// Inclusive start, UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
     pub start: String,
@@ -42,6 +43,7 @@ pub struct TimeWindow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Roe {
     #[serde(default = "default_schema")]
     pub schema_version: u32,
@@ -94,9 +96,41 @@ fn normalize_scope(entry: &str) -> String {
             Some((h, p)) => (h, format!("/{p}")),
             None => (rest, String::new()),
         };
-        format!("{}://{}{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), path)
+        let scheme = scheme.to_ascii_lowercase();
+        let mut host = host.to_ascii_lowercase();
+        let default_port = match scheme.as_str() {
+            "https" => ":443",
+            "http" => ":80",
+            _ => "",
+        };
+        if !default_port.is_empty() {
+            if let Some(h) = host.strip_suffix(default_port) {
+                host = h.to_string();
+            }
+        }
+        // `host.` and `host` name the same server.
+        let host = host.replacen(".:", ":", 1);
+        let host = host.trim_end_matches('.');
+        format!("{scheme}://{host}{path}")
     } else {
         e.to_string()
+    }
+}
+
+/// Spellings that a server may resolve differently from how they
+/// compare as text. They are refused rather than normalized.
+fn is_ambiguous(s: &str) -> bool {
+    let s = s.trim();
+    match s.split_once("://") {
+        Some((_, rest)) => {
+            rest.contains(['?', '#', '%', '\\', '@'])
+                || rest
+                    .trim_end_matches('/')
+                    .split('/')
+                    .skip(1)
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        }
+        None => s.split(['/', '\\']).any(|seg| seg == ".."),
     }
 }
 
@@ -184,6 +218,13 @@ pub fn compile(roe: Roe) -> Result<CompiledRoe, Vec<String>> {
     if roe.authorized_windows.is_empty() {
         errors.push("no authorized_windows (fail-closed: execution is never in window)".into());
     }
+    for entry in roe.in_scope.iter().chain(&roe.out_scope) {
+        if is_ambiguous(entry) {
+            errors.push(format!(
+                "scope entry '{entry}' is ambiguous (query, fragment, %-encoding, userinfo, backslash, or empty/./.. segment)"
+            ));
+        }
+    }
     for in_entry in &roe.in_scope {
         for out_entry in &roe.out_scope {
             // An out_scope entry strictly inside an in_scope entry
@@ -245,7 +286,9 @@ impl CompiledRoe {
         if !self.roe.techniques.iter().any(|t| t == technique) {
             reasons.push("technique_not_authorized".into());
         }
-        if self.roe.out_scope.iter().any(|e| scope_matches(e, target)) {
+        if is_ambiguous(target) {
+            reasons.push("target_ambiguous".into());
+        } else if self.roe.out_scope.iter().any(|e| scope_matches(e, target)) {
             reasons.push("target_excluded".into());
         } else if !self.roe.in_scope.iter().any(|e| scope_matches(e, target)) {
             reasons.push("target_out_of_scope".into());
@@ -278,9 +321,23 @@ fn load_roe(path: &Path) -> Result<Roe, String> {
     serde_json::from_str(&text).map_err(|e| format!("{} is not a valid RoE: {e}", path.display()))
 }
 
-fn record_gate_event(base: &Path, asset: &str, target: &str, technique: &str, at: i64, d: &Decision) {
+/// Append a decision. An existing log that cannot be read is left
+/// untouched and reported, never replaced.
+fn record_gate_event(
+    base: &Path,
+    asset: &str,
+    target: &str,
+    technique: &str,
+    at: i64,
+    d: &Decision,
+) -> Result<(), String> {
     let path = base.join(GATE_EVENTS);
-    let mut events = crate::load_list(&path);
+    let fail = |e: String| format!("cannot record in {}: {e}", path.display());
+    let mut events: Vec<Value> = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| fail(e.to_string()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(fail(e.to_string())),
+    };
     events.push(json!({
         "at": format_iso_utc(at),
         "asset": asset,
@@ -290,26 +347,32 @@ fn record_gate_event(base: &Path, asset: &str, target: &str, technique: &str, at
         "reasons": d.reasons,
         "resume_at": d.resume_at,
     }));
-    let _ = crate::save_json(&path, &Value::Array(events));
+    crate::save_json(&path, &Value::Array(events)).map_err(|e| fail(e.to_string()))
 }
 
 /// Execution-time gate used by active work. Absent canonical RoE
 /// keeps the engagement-only behavior; a present but invalid or
 /// refusing RoE stops execution and records why.
 pub fn gate_for_execution(base: &Path, asset_id: &str, technique: &str) -> Result<(), String> {
+    let target = crate::get_asset(base, asset_id)
+        .map(|a| a.target)
+        .unwrap_or_default();
+    gate_target(base, asset_id, &target, technique)
+}
+
+/// The same gate for one concrete target, for requests that go
+/// beyond the asset's registered URL.
+pub fn gate_target(base: &Path, asset_id: &str, target: &str, technique: &str) -> Result<(), String> {
     let canonical = base.join(CANONICAL);
     if !canonical.exists() {
         return Ok(());
     }
-    let target = crate::get_asset(base, asset_id)
-        .map(|a| a.target)
-        .unwrap_or_default();
     let at = crate::now_epoch();
     let compiled = load_roe(&canonical)
         .and_then(|roe| compile(roe).map_err(|errs| errs.join("; ")))
         .map_err(|e| format!("canonical {CANONICAL} does not compile (fail-closed): {e}"))?;
-    let decision = compiled.check(asset_id, &target, technique, at);
-    record_gate_event(base, asset_id, &target, technique, at, &decision);
+    let decision = compiled.check(asset_id, target, technique, at);
+    record_gate_event(base, asset_id, target, technique, at, &decision)?;
     if decision.allowed {
         Ok(())
     } else {
@@ -455,7 +518,10 @@ pub fn cmd_roe_check(
         }
     };
     let decision = compiled.check(asset, target, technique, at_epoch);
-    record_gate_event(base, asset, target, technique, at_epoch, &decision);
+    if let Err(e) = record_gate_event(base, asset, target, technique, at_epoch, &decision) {
+        eprintln!("refused: {e}");
+        return 2;
+    }
     println!("{}", serde_json::to_string_pretty(&decision).unwrap());
     if decision.allowed {
         0
