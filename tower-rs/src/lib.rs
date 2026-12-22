@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod evidence;
+pub mod roe;
+
 pub const USER_AGENT: &str = "SeCute-tower (authorized posture check)";
 
 // ---------------------------------------------------------------- time
@@ -48,7 +51,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -282,12 +285,28 @@ pub fn active_engagement(
         })
 }
 
+pub fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub fn require_engagement(base: &Path, asset_id: &str, technique: &str) -> Option<Engagement> {
     let eng = active_engagement(base, asset_id, technique, None);
     if eng.is_none() {
         eprintln!(
             "refused: no active engagement covers asset {asset_id} / technique {technique} today. Record one with `engage add` first."
         );
+        return None;
+    }
+    // Opt-in finer contract: when a canonical RoE exists, active
+    // work must also be inside its scope and time windows. The
+    // refusal (with resume time) is recorded in gate-events.json,
+    // so a stopped run is never silently counted as success.
+    if let Err(reason) = roe::gate_for_execution(base, asset_id, technique) {
+        eprintln!("refused: {reason}");
+        return None;
     }
     eng
 }
@@ -862,6 +881,15 @@ fn parse_cert_date(s: &str) -> Option<DateTime> {
 /// Returns (findings, posture) where posture maps check names to
 /// pass/fail for the zero-trust dashboard.
 pub fn check_web(asset: &Asset) -> (Vec<Finding>, BTreeMap<String, String>) {
+    check_web_gated(asset, &|_| true)
+}
+
+/// `check_web`, asking `permitted` before each request to a URL
+/// other than the asset's own. A refused check is `skipped`.
+pub fn check_web_gated(
+    asset: &Asset,
+    permitted: &dyn Fn(&str) -> bool,
+) -> (Vec<Finding>, BTreeMap<String, String>) {
     let target = &asset.target;
     let parts = parse_url(target);
     let mut findings: Vec<Finding> = Vec::new();
@@ -955,20 +983,24 @@ pub fn check_web(asset: &Asset) -> (Vec<Finding>, BTreeMap<String, String>) {
             parts.authority,
             if parts.path.is_empty() { "/".into() } else { parts.path.clone() }
         );
-        let (st2, h2, _) = http_get(&http_url);
-        let resp2 = HttpResponse { status: st2.unwrap_or(0), headers: h2, body: Vec::new() };
-        let loc = resp2.header("location").unwrap_or("");
-        if matches!(st2, Some(301 | 302 | 307 | 308)) && loc.starts_with("https://") {
-            ok!("http_redirect");
+        if permitted(&http_url) {
+            let (st2, h2, _) = http_get(&http_url);
+            let resp2 = HttpResponse { status: st2.unwrap_or(0), headers: h2, body: Vec::new() };
+            let loc = resp2.header("location").unwrap_or("");
+            if matches!(st2, Some(301 | 302 | 307 | 308)) && loc.starts_with("https://") {
+                ok!("http_redirect");
+            } else {
+                fail!(
+                    "http_redirect", "medium", "HTTP does not redirect to HTTPS",
+                    &format!(
+                        "GET {http_url} returned {} without an HTTPS redirect.",
+                        st2.map(|s| s.to_string()).unwrap_or_else(|| "None".into())
+                    ),
+                    ""
+                );
+            }
         } else {
-            fail!(
-                "http_redirect", "medium", "HTTP does not redirect to HTTPS",
-                &format!(
-                    "GET {http_url} returned {} without an HTTPS redirect.",
-                    st2.map(|s| s.to_string()).unwrap_or_else(|| "None".into())
-                ),
-                ""
-            );
+            posture.insert("http_redirect".into(), "skipped".into());
         }
     }
 
@@ -1055,11 +1087,13 @@ pub fn check_web(asset: &Asset) -> (Vec<Finding>, BTreeMap<String, String>) {
         ok!("version_disclosure");
     }
 
-    let (st3, _, _) = http_get(&format!(
+    let txt_url = format!(
         "{}://{}/.well-known/security.txt",
         parts.scheme, parts.authority
-    ));
-    if st3 == Some(200) {
+    );
+    if !permitted(&txt_url) {
+        posture.insert("security_txt".into(), "skipped".into());
+    } else if http_get(&txt_url).0 == Some(200) {
         ok!("security_txt");
     } else {
         fail!(
@@ -1086,7 +1120,11 @@ pub fn cmd_check_web(base: &Path, asset_id: &str) -> i32 {
     if require_engagement(base, asset_id, "blackbox").is_none() {
         return 2;
     }
-    let (findings, posture) = check_web(&asset);
+    let (findings, posture) = check_web_gated(&asset, &|url| {
+        roe::gate_target(base, asset_id, url, "blackbox")
+            .map_err(|reason| eprintln!("skipped {url}: {reason}"))
+            .is_ok()
+    });
     let added = add_findings(base, &findings);
     let path = store(base, "posture.json");
     let mut postures = load_map(&path);

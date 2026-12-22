@@ -60,6 +60,75 @@ enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// Rules of engagement: operator-owned canonical file, candidate
+    /// proposals, scope/time-window checks for active work
+    Roe {
+        #[command(subcommand)]
+        action: RoeAction,
+    },
+    /// Evidence packs: explicitly selected files with index and checksums
+    Evidence {
+        #[command(subcommand)]
+        action: EvidenceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoeAction {
+    /// Write a candidate RoE from a file (canonical roe.json untouched)
+    Propose {
+        /// Candidate RoE JSON to validate and stage
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Promote the candidate to canonical roe.json (operator action)
+    Adopt {
+        /// Who is adopting the RoE
+        #[arg(long)]
+        by: String,
+        /// Deliberately supersede an existing canonical roe.json
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Validate the canonical RoE (or the candidate with --candidate)
+    Validate {
+        #[arg(long)]
+        candidate: bool,
+    },
+    /// Check one (asset, target, technique) against the canonical RoE;
+    /// prints the decision as JSON, exit 2 when refused
+    Check {
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        technique: String,
+        /// Moment to check, UTC ISO-8601 (default: now)
+        #[arg(long)]
+        at: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvidenceAction {
+    /// Zip explicitly selected files with INDEX.md and SHA256SUMS.
+    /// Nothing is redacted.
+    Pack {
+        /// Output .zip path
+        #[arg(long)]
+        out: PathBuf,
+        /// File to include (repeat per file; explicit selection only)
+        #[arg(long = "file", required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, default_value_t = tower::evidence::DEFAULT_MAX_FILES)]
+        max_files: usize,
+        #[arg(long, default_value_t = tower::evidence::DEFAULT_MAX_TOTAL_BYTES)]
+        max_bytes: u64,
+        /// Overwrite the output if it exists
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -200,6 +269,26 @@ fn main() -> ExitCode {
         Command::Session {
             action: SessionAction::List,
         } => tower::cmd_session_list(&base),
+        Command::Roe { action } => match action {
+            RoeAction::Propose { from } => tower::roe::cmd_roe_propose(&base, &from),
+            RoeAction::Adopt { by, replace } => tower::roe::cmd_roe_adopt(&base, &by, replace),
+            RoeAction::Validate { candidate } => tower::roe::cmd_roe_validate(&base, candidate),
+            RoeAction::Check {
+                asset,
+                target,
+                technique,
+                at,
+            } => tower::roe::cmd_roe_check(&base, &asset, &target, &technique, at.as_deref()),
+        },
+        Command::Evidence { action } => match action {
+            EvidenceAction::Pack {
+                out,
+                files,
+                max_files,
+                max_bytes,
+                force,
+            } => tower::evidence::cmd_evidence_pack(&out, &files, max_files, max_bytes, force),
+        },
     };
     ExitCode::from(rc as u8)
 }
