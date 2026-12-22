@@ -24,6 +24,16 @@ the tree.
   share one store directory. Finding IDs, severities, details and
   the rendered dashboard HTML match the Python output exactly
   (verified by a side-by-side scenario run, 2026-12-03).
+- Rust-era addition: `roe propose|adopt|validate|check` manages
+  an operator-owned rules-of-engagement file (`roe.json`;
+  candidates land in `roe.candidate.json` and only an explicit
+  adopt promotes them). When a canonical RoE exists, active work
+  must also be inside its in/out scope and authorized time
+  windows (blackout windows stop execution; refusals and resume
+  times are recorded in `gate-events.json`). `evidence pack`
+  zips explicitly selected files with `INDEX.md` and
+  `SHA256SUMS`; nothing is redacted. See
+  `docs/plan-roe-evidence.md`.
 
 ## Build & test
 
