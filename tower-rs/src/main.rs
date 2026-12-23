@@ -85,6 +85,47 @@ enum Command {
         #[command(subcommand)]
         action: EvidenceAction,
     },
+    /// Overdose mode: Kali tool bundles (fixed arguments, plan by
+    /// default, --execute to run) and an operator shell, in
+    /// disposable Docker containers under dedicated techniques
+    /// (od-recon / od-active / od-shell)
+    Overdose {
+        /// Asset id (bundle form: `overdose <asset> --level 1|2`)
+        asset: Option<String>,
+        /// Bundle level: 1 = recon, 2 = active web scan
+        #[arg(long, default_value_t = 1)]
+        level: u8,
+        /// Actually run the bundle (default: print the plan only)
+        #[arg(long)]
+        execute: bool,
+        /// Operator-built overdose image
+        #[arg(long, default_value = tower::overdose::DEFAULT_IMAGE)]
+        image: String,
+        /// Output directory for the manifest and raw tool output
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<OverdoseAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OverdoseAction {
+    /// Interactive Kali shell for manual work (od-shell technique;
+    /// arbitrary commands inside, scope is the operator's duty)
+    Shell {
+        /// Asset id
+        asset: String,
+        /// Operator-built overdose image
+        #[arg(long, default_value = tower::overdose::DEFAULT_IMAGE)]
+        image: String,
+        /// Output directory mounted at /out (kept after the shell)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Skip the typed asset-id confirmation
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -307,6 +348,53 @@ fn main() -> ExitCode {
                 max_bytes,
                 force,
             } => tower::evidence::cmd_evidence_pack(&out, &files, max_files, max_bytes, force),
+        },
+        Command::Overdose {
+            asset,
+            level,
+            execute,
+            image,
+            out,
+            action,
+        } => match action {
+            Some(OverdoseAction::Shell {
+                asset,
+                image,
+                out,
+                yes,
+            }) => {
+                let opts = tower::overdose::ShellOptions {
+                    image,
+                    out,
+                    yes,
+                    ..Default::default()
+                };
+                let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+                let mut confirm = || {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).ok().map(|_| line)
+                };
+                tower::overdose::cmd_overdose_shell(
+                    &base,
+                    &asset,
+                    &opts,
+                    stdin_is_tty,
+                    &mut confirm,
+                )
+            }
+            None => match asset {
+                Some(asset) => {
+                    let opts = tower::overdose::Options {
+                        level,
+                        execute,
+                        image,
+                        out,
+                        ..Default::default()
+                    };
+                    tower::overdose::cmd_overdose(&base, &asset, &opts)
+                }
+                None => usage_error("overdose needs an asset id, or `overdose shell <asset>`"),
+            },
         },
     };
     ExitCode::from(rc as u8)

@@ -21,6 +21,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod evidence;
+pub mod overdose;
 pub mod roe;
 pub mod waf;
 

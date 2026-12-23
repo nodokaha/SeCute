@@ -53,6 +53,20 @@ the tree.
   output, or timeout (`--timeout`, default 60s) is an error and
   leaves any earlier record untouched. See
   `docs/plan-waf-fingerprint.md`.
+- Rust-era addition: `overdose <asset> --level 1|2 [--execute]`
+  runs fixed Kali tool bundles (level 1 recon: whatweb/wafw00f/
+  sslscan/nmap of the single host:port; level 2 active:
+  nikto/nuclei/ffuf against the origin root) in disposable Docker
+  containers, plan-only by default, under the dedicated
+  `od-recon` / `od-active` techniques. `overdose shell <asset>`
+  opens an interactive Kali container for manual work under the
+  separate `od-shell` technique, with an entry warning and typed
+  confirmation; destinations inside the shell are not technically
+  restricted, and command history is not recorded. The image is
+  operator-built from `Dockerfile.overdose` (profiles `web` /
+  `full`); a run never pulls or builds it. Raw output and a
+  manifest land in the output directory; nothing is imported
+  into findings. See `docs/plan-overdose.md`.
 
 ## Build & test
 
