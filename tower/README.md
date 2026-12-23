@@ -21,6 +21,14 @@ $TOWER engage add --asset web1 --techniques blackbox \
 #    a valid engagement)
 $TOWER check-web web1
 
+# 3b. Optional: fingerprint the WAF in front of the site with an
+#     operator-installed wafw00f. This sends attack-looking
+#     requests, so it needs its own engagement technique
+#     (a blackbox engagement does not cover it)
+$TOWER engage add --asset web1 --techniques waf-fingerprint \
+    --from 2026-12-02 --to 2026-12-09 --by "your name"
+$TOWER check-waf web1   # -> waf.json (not a finding, not posture)
+
 # 4. SAST etc. via the harness, under a "sast" engagement
 $TOWER run web1 --profile sast        # repo assets
 $TOWER import-report web1 path/to/report.json
@@ -42,6 +50,10 @@ $TOWER report   # -> site/index.html
   an engagement's window/techniques, or automate intrusion.
   Penetration work is performed by humans (or external tools)
   inside an engagement; results are imported and tracked here.
+  The one active probe beyond posture checks is `check-waf`
+  (wafw00f fingerprinting), kept as a separate explicit command
+  under its own `waf-fingerprint` technique; see
+  `docs/plan-waf-fingerprint.md`.
 
 Findings from every source share one shape
 (`asset / source / check / severity / title / detail / evidence /

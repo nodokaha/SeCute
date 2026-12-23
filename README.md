@@ -190,7 +190,7 @@ CI（GitHub Actions）は push のたびに、テスト一式に加えてスキ�
 - Traffic audit：単体ツールとして実装済み（Harness 本体への統合は今後）
 - Tracker：取り込み・照合・ダッシュボードまで実装済み（任意コンポーネントとして分離）
 - Newsroom：収集→LLM 起草→承認→静的サイト生成まで実装済み（投稿は承認済みキューの先を別途接続する設計。`newsroom/README.md` 参照）
-- Control tower：資産台帳・実施許可・ブラックボックスポスチャ検査・所見集約ダッシュボードまで実装済み（`tower/README.md` 参照）
+- Control tower：資産台帳・実施許可・ブラックボックスポスチャ検査・所見集約ダッシュボードまで実装済み（`tower-rs/README.md` 参照）。WAF 指紋判定（`check-waf`、運用者が入れた wafw00f を明示許可 `waf-fingerprint` のもとで呼ぶ）も実装済み（`docs/plan-waf-fingerprint.md` 参照）
 - Harness / Traffic audit / Newsroom / Control tower は Rust 実装（旧 Python 実装と出力互換を検証して置き換え済み）。Tracker のみ Python のまま
 - 実行履歴：seccheck の全実行を `.secute/events.sqlite` に記録し横断検索できる（Phase 1。AI セッションの取り込みは今後）
 - 今後の予定：Tracker の分離整理

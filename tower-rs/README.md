@@ -34,6 +34,25 @@ the tree.
   zips explicitly selected files with `INDEX.md` and
   `SHA256SUMS`; nothing is redacted. See
   `docs/plan-roe-evidence.md`.
+- Rust-era addition: `check-waf <asset>` fingerprints the WAF in
+  front of a url asset with an operator-installed
+  [wafw00f](https://github.com/EnableSecurity/wafw00f) (PATH, or
+  `--wafw00f-bin`; SeCute neither bundles nor installs it, so its
+  version is not pinned and the version that ran is recorded).
+  wafw00f sends attack-looking requests, so unlike `check-web`
+  it is an explicit command of its own and needs an engagement
+  covering the dedicated `waf-fingerprint` technique — a
+  `blackbox` authorization does not cover it — plus the
+  canonical RoE gate when one exists. Redirects are never
+  followed (`--noredirect`), so probes cannot leave the
+  authorized scope. Results land in `waf.json` (not
+  `findings.json`: a detected WAF is not a vulnerability; not
+  `posture.json`: detected/not-detected is not pass/fail).
+  "Not detected" is recorded as exactly that — it does not prove
+  no WAF is present. A missing tool, non-zero exit, unparsable
+  output, or timeout (`--timeout`, default 60s) is an error and
+  leaves any earlier record untouched. See
+  `docs/plan-waf-fingerprint.md`.
 
 ## Build & test
 
