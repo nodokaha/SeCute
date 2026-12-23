@@ -1,6 +1,6 @@
 //! CLI for the SeCute control tower, parsed with clap.
 //! Layout mirrors the original argparse CLI: a global --base and
-//! subcommands asset / engage / check-web / run / import-report /
+//! subcommands asset / engage / check-web / check-waf / run / import-report /
 //! report, with the same exit codes (0 ok, 1 error, 2
 //! engagement-gate refusal or usage error). The session subcommand
 //! (black-box challenge records) is a Rust-era addition.
@@ -38,6 +38,20 @@ enum Command {
         /// Asset id
         asset: String,
     },
+    /// Fingerprint the WAF in front of a url asset with wafw00f.
+    /// Unlike check-web this sends attack-looking requests, so it
+    /// needs its own engagement technique (waf-fingerprint)
+    CheckWaf {
+        /// Asset id
+        asset: String,
+        /// wafw00f executable (default: wafw00f on PATH; the tool
+        /// is operator-installed, not bundled)
+        #[arg(long)]
+        wafw00f_bin: Option<PathBuf>,
+        /// Seconds before wafw00f is killed
+        #[arg(long, default_value_t = tower::waf::DEFAULT_TIMEOUT_SECS)]
+        timeout: u64,
+    },
     /// Run the harness against a repo asset inside its engagement window
     Run {
         /// Asset id
@@ -70,6 +84,47 @@ enum Command {
     Evidence {
         #[command(subcommand)]
         action: EvidenceAction,
+    },
+    /// Overdose mode: Kali tool bundles (fixed arguments, plan by
+    /// default, --execute to run) and an operator shell, in
+    /// disposable Docker containers under dedicated techniques
+    /// (od-recon / od-active / od-shell)
+    Overdose {
+        /// Asset id (bundle form: `overdose <asset> --level 1|2`)
+        asset: Option<String>,
+        /// Bundle level: 1 = recon, 2 = active web scan
+        #[arg(long, default_value_t = 1)]
+        level: u8,
+        /// Actually run the bundle (default: print the plan only)
+        #[arg(long)]
+        execute: bool,
+        /// Operator-built overdose image
+        #[arg(long, default_value = tower::overdose::DEFAULT_IMAGE)]
+        image: String,
+        /// Output directory for the manifest and raw tool output
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<OverdoseAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OverdoseAction {
+    /// Interactive Kali shell for manual work (od-shell technique;
+    /// arbitrary commands inside, scope is the operator's duty)
+    Shell {
+        /// Asset id
+        asset: String,
+        /// Operator-built overdose image
+        #[arg(long, default_value = tower::overdose::DEFAULT_IMAGE)]
+        image: String,
+        /// Output directory mounted at /out (kept after the shell)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Skip the typed asset-id confirmation
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -248,6 +303,11 @@ fn main() -> ExitCode {
                 },
         } => tower::cmd_engage_add(&base, &asset, &techniques, &from, &to, &by, &note),
         Command::CheckWeb { asset } => tower::cmd_check_web(&base, &asset),
+        Command::CheckWaf {
+            asset,
+            wafw00f_bin,
+            timeout,
+        } => tower::waf::cmd_check_waf(&base, &asset, wafw00f_bin.as_deref(), timeout),
         Command::Run { asset, profile } => tower::cmd_run(&base, &asset, &profile, &exe_dir),
         Command::ImportReport { asset, report } => {
             tower::cmd_import_report(&base, &asset, &report)
@@ -288,6 +348,53 @@ fn main() -> ExitCode {
                 max_bytes,
                 force,
             } => tower::evidence::cmd_evidence_pack(&out, &files, max_files, max_bytes, force),
+        },
+        Command::Overdose {
+            asset,
+            level,
+            execute,
+            image,
+            out,
+            action,
+        } => match action {
+            Some(OverdoseAction::Shell {
+                asset,
+                image,
+                out,
+                yes,
+            }) => {
+                let opts = tower::overdose::ShellOptions {
+                    image,
+                    out,
+                    yes,
+                    ..Default::default()
+                };
+                let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+                let mut confirm = || {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).ok().map(|_| line)
+                };
+                tower::overdose::cmd_overdose_shell(
+                    &base,
+                    &asset,
+                    &opts,
+                    stdin_is_tty,
+                    &mut confirm,
+                )
+            }
+            None => match asset {
+                Some(asset) => {
+                    let opts = tower::overdose::Options {
+                        level,
+                        execute,
+                        image,
+                        out,
+                        ..Default::default()
+                    };
+                    tower::overdose::cmd_overdose(&base, &asset, &opts)
+                }
+                None => usage_error("overdose needs an asset id, or `overdose shell <asset>`"),
+            },
         },
     };
     ExitCode::from(rc as u8)

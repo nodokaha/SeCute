@@ -1,0 +1,77 @@
+# Overdose-mode tool image for the SeCute control tower.
+#
+# Base: the official Kali Linux image. It is deliberately minimal
+# and ships no tools by default, so this file installs a selected
+# package list instead of a metapackage such as
+# kali-linux-headless (which would pull in thousands of packages,
+# including GUI and wireless tooling that a URL-asset bundle never
+# uses).
+#
+# Profiles (build argument OD_PROFILE):
+#   web  (default) web reconnaissance / scanning tools. This is
+#        the image the automatic bundles (od-recon / od-active)
+#        and the operator shell expect.
+#   full web plus network/AD enumeration, password, database and
+#        exploitation tools for manual use in the od-shell. The
+#        automatic bundles never run the full-only tools.
+#
+# Build (operator action; SeCute never pulls or builds during a
+# run):
+#   docker build -f Dockerfile.overdose --build-arg OD_PROFILE=web \
+#       -t secute-overdose:web .
+#   docker build -f Dockerfile.overdose --build-arg OD_PROFILE=full \
+#       -t secute-overdose:full .
+#
+# Reproducibility: Kali is a rolling distribution, so package
+# versions move. For a reproducible image, pin the base by digest
+# via KALI_IMAGE (kalilinux/kali-rolling@sha256:<digest>) and
+# record the built image ID; the exact package versions installed
+# are written to /opt/secute-overdose/packages.txt at build time.
+#
+# Deliberately not installed:
+#   zaproxy  - large Java application; use it outside the bundle
+#              image if needed.
+#   seclists - very large wordlist collection; the dirb common
+#              list covers the automatic bundle, and operators can
+#              mount their own lists into /out for shell work.
+#   nuclei templates - the Kali nuclei package ships the scanner
+#              only. Templates are not downloaded at build or run
+#              time by SeCute; without a template tree under
+#              /opt/nuclei-templates the bundle reports nuclei as
+#              not_ready instead of scanning with nothing.
+
+ARG KALI_IMAGE=kalilinux/kali-rolling:latest
+FROM ${KALI_IMAGE}
+
+ARG OD_PROFILE=web
+
+# Selected packages only; every name below is a Kali package.
+# Keep this list explicit: adding a tool is a reviewable change,
+# not a metapackage bump.
+RUN set -eu; \
+    web_packages="nmap whatweb wafw00f sslscan sslyze httpx-toolkit katana \
+        nikto nuclei ffuf gobuster feroxbuster dirsearch wfuzz wapiti \
+        wpscan joomscan dirb"; \
+    full_packages="dnsrecon enum4linux-ng smbmap netexec impacket-scripts \
+        hydra john hashcat sqlmap commix metasploit-framework exploitdb \
+        masscan naabu amass subfinder assetfinder theharvester"; \
+    case "$OD_PROFILE" in \
+        web)  packages="$web_packages" ;; \
+        full) packages="$web_packages $full_packages" ;; \
+        *) echo "OD_PROFILE must be web or full, got: $OD_PROFILE" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates $packages; \
+    mkdir -p /opt/secute-overdose /opt/nuclei-templates; \
+    { echo "profile: $OD_PROFILE"; \
+      for p in $packages; do dpkg-query -W -f='${Package} ${Version}\n' "$p"; done; \
+    } > /opt/secute-overdose/packages.txt; \
+    chmod -R a+rX /opt/secute-overdose /opt/nuclei-templates; \
+    rm -rf /var/lib/apt/lists/*
+
+# Non-root by default. The tower also passes the host uid:gid
+# explicitly so /out files belong to the operator.
+RUN useradd --create-home --uid 10001 od
+USER od
+WORKDIR /out
