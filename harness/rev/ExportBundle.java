@@ -1,18 +1,3 @@
-// ExportBundle.java — Ghidra headless post-script for the
-// secute-rev engine image.
-//
-// Exports the analysis bundle the harness verifies AI output
-// against (docs/plan-binary-analysis.md): for every function its
-// address, name, size, decompiled C, call targets, referenced
-// strings and imports, plus the binary's global strings and
-// imports. The bundle is a contract, not a report: everything in
-// it is deterministic engine output, and the harness treats it as
-// the ground truth for citation checks.
-//
-// Script args: <output path> [target sha256]
-// The sha256 is computed by the entrypoint (the script does not
-// hash the input file itself).
-
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
@@ -80,9 +65,6 @@ public class ExportBundle extends GhidraScript {
         String outPath = args[0];
         String sha = args.length > 1 ? args[1] : "";
 
-        // ---- global strings: address -> value --------------------
-        // Defined data whose value is a String (string data types
-        // surface their contents as String values).
         Map<Long, String> stringsByAddr = new TreeMap<>();
         DataIterator dit = currentProgram.getListing().getDefinedData(true);
         while (dit.hasNext()) {
@@ -93,8 +75,7 @@ public class ExportBundle extends GhidraScript {
             }
         }
 
-        // ---- imports: external symbols ---------------------------
-        List<String[]> imports = new ArrayList<>(); // {name, address}
+        List<String[]> imports = new ArrayList<>();
         Set<String> importNames = new TreeSet<>();
         SymbolIterator ext = currentProgram.getSymbolTable().getExternalSymbols();
         while (ext.hasNext()) {
@@ -104,7 +85,6 @@ public class ExportBundle extends GhidraScript {
         }
         imports.sort(Comparator.comparing(a -> a[0]));
 
-        // ---- entry point ------------------------------------------
         String entry = null;
         AddressIterator entries =
             currentProgram.getSymbolTable().getExternalEntryPointIterator();
@@ -112,7 +92,6 @@ public class ExportBundle extends GhidraScript {
             entry = hex(entries.next());
         }
 
-        // ---- functions ----------------------------------------------
         ReferenceManager refs = currentProgram.getReferenceManager();
         DecompInterface decomp = new DecompInterface();
         decomp.setOptions(new DecompileOptions());
@@ -125,8 +104,6 @@ public class ExportBundle extends GhidraScript {
         FunctionIterator fit = currentProgram.getFunctionManager().getFunctions(true);
         while (fit.hasNext()) {
             Function f = fit.next();
-            // External-space "functions" are the imports themselves;
-            // they are already listed above.
             if (f.getEntryPoint().getAddressSpace().isExternalSpace()) {
                 continue;
             }
@@ -141,8 +118,7 @@ public class ExportBundle extends GhidraScript {
                 fnJson.append(",\n");
             }
 
-            // Calls: resolved callees (name + entry address).
-            Map<String, String> calls = new LinkedHashMap<>(); // name -> address
+            Map<String, String> calls = new LinkedHashMap<>();
             if (decompOk) {
                 try {
                     Set<Function> called = f.getCalledFunctions(monitor);
@@ -156,8 +132,6 @@ public class ExportBundle extends GhidraScript {
                 }
             }
 
-            // Referenced strings: walk the body's instruction
-            // references and keep the ones landing on string data.
             Map<Long, String> fnStrings = new TreeMap<>();
             InstructionIterator iit =
                 currentProgram.getListing().getInstructions(f.getBody(), true);
@@ -171,8 +145,6 @@ public class ExportBundle extends GhidraScript {
                 }
             }
 
-            // Imports used by this function: call targets that are
-            // external symbols.
             Set<String> fnImports = new TreeSet<>();
             for (String name : calls.keySet()) {
                 if (importNames.contains(name)) {
@@ -226,7 +198,6 @@ public class ExportBundle extends GhidraScript {
             decomp.dispose();
         }
 
-        // ---- assemble ------------------------------------------------
         StringBuilder out = new StringBuilder();
         out.append("{\n");
         out.append("  \"kind\": \"secute-analysis-bundle\",\n");

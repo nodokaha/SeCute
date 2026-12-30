@@ -1,18 +1,3 @@
-# Scanner image for the SeCute harness.
-# Contains only scanning tools; targets are mounted read-only at /target.
-#
-# Supply-chain pinning: the base image and the Trivy stage are pinned
-# by digest, and every downloaded tool archive is verified against a
-# SHA256 pinned next to its version below before it is unpacked. Each
-# pinned hash comes from the project's published checksums file and
-# was re-verified against the artifact it describes. To update a tool:
-# bump its version, replace its SHA256 with the value from the new
-# release's checksums file, and refresh the base image digest (use the
-# tag's manifest-list digest from the registry).
-
-# Trivy publishes no binary archives (and no checksums file) on its
-# GitHub releases, so it is copied from the official image, pinned by
-# digest, instead of piping a moving branch's install script into sh.
 FROM aquasec/trivy:0.58.1@sha256:ab70a02200597efa04748f210f793936eb647cbcdb0ea69cc30b226d6f5a22c7 AS trivy
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
@@ -26,17 +11,10 @@ ARG SYFT_SHA256=bf52519eb57f675d47c07d43213cb6dff6449f3d6d1147ff6701ed91f44eef0c
 ARG GRYPE_VERSION=0.121.3
 ARG GRYPE_SHA256=e9da18cc1429e786722e32161288103600efffd8e483c90761f90485bd1bec85
 ARG OPENGREP_VERSION=2.1.0
-# Opengrep publishes signatures (.sig/.cert) rather than a checksums
-# file; this SHA256 was computed from the release artifact itself and
-# is re-verified at build time like the others.
 ARG OPENGREP_SHA256=d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974
 ARG OPENGREP_RULES_COMMIT=f1d2b562b414783763fd02a6ed2736eaed622efa
 ARG OPENGREP_RULES_SHA256=9a5f1cd5c625418cc1c776120123e2d4371df9bb66e099426b17c3488e13619d
 ARG ZIZMOR_VERSION=1.33.1
-# zizmor publishes no checksums file for its release tarballs; this
-# SHA256 was computed from the release artifact itself and is
-# re-verified at build time like the others (same treatment as
-# Opengrep above).
 ARG ZIZMOR_SHA256=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
 
 RUN apt-get update \
@@ -81,10 +59,6 @@ RUN curl -sSL -o /tmp/zizmor.tar.gz \
  && tar -xzf /tmp/zizmor.tar.gz -C /usr/local/bin zizmor \
  && rm /tmp/zizmor.tar.gz
 
-# Bake the Opengrep rule set into the image, pinned to a commit, so
-# that SAST scans run fully offline and the exact rules that judged a
-# target are part of the scan's provenance (RULES_VERSION is copied
-# into each sast run's output). Refresh by rebuilding the image.
 RUN curl -sSL -o /tmp/opengrep-rules.tar.gz \
       "https://codeload.github.com/opengrep/opengrep-rules/tar.gz/${OPENGREP_RULES_COMMIT}" \
  && echo "${OPENGREP_RULES_SHA256}  /tmp/opengrep-rules.tar.gz" | sha256sum -c - \
@@ -94,18 +68,9 @@ RUN curl -sSL -o /tmp/opengrep-rules.tar.gz \
  && chmod -R a+rX /opt/opengrep-rules \
  && rm /tmp/opengrep-rules.tar.gz
 
-# SeCute's own supplemental rules live in this repository
-# (harness/rules/), not in the upstream tarball. They are copied in as
-# an extra "secute" config directory inside the rules tree; the scan
-# records the file's SHA256 into each sast run's provenance. The
-# build context is harness/ (see .github/workflows/ci.yml).
 COPY rules /opt/opengrep-rules/secute
 RUN chmod -R a+rX /opt/opengrep-rules/secute
 
-# Pre-download the Trivy checks bundle into the image so config scans
-# run fully offline (--skip-check-update). The bundle is small (~3 MB);
-# its digest sits in /opt/trivy-cache/policy/metadata.json, which each
-# iac run copies into its output as provenance. Refresh by rebuilding.
 RUN mkdir -p /opt/trivy-cache /tmp/trivy-bundle-dummy \
  && printf 'resource "aws_s3_bucket" "dummy" {}\n' \
       > /tmp/trivy-bundle-dummy/main.tf \
@@ -115,23 +80,11 @@ RUN mkdir -p /opt/trivy-cache /tmp/trivy-bundle-dummy \
  && chmod -R a+rX /opt/trivy-cache \
  && rm -rf /tmp/trivy-bundle-dummy
 
-# Bake the Grype vulnerability DB into the image so that scans run fully
-# offline (--network none). Refresh the DB by rebuilding the image.
-# The DB lives at a fixed path (not in root's home directory) and is
-# world-readable, because the harness runs the container as a non-root
-# user and Grype must still find it.
 RUN mkdir -p /opt/grype/db \
  && GRYPE_DB_CACHE_DIR=/opt/grype/db grype db update \
  && chmod -R a+rX /opt/grype
 ENV GRYPE_DB_AUTO_UPDATE=false GRYPE_DB_CACHE_DIR=/opt/grype/db
 
-# Bake the OSV vulnerability DBs into the image the same way, so
-# osv-scanner v2 also runs fully offline (--offline). The download
-# is driven by the ecosystems the scanned target declares, so the
-# dummy target carries one small lockfile per ecosystem the image
-# bakes for — the ten the harness reports coverage for. The build
-# fails if any expected database is missing afterwards. Refresh
-# by rebuilding. (~300 MB total, most of it npm.)
 RUN mkdir -p /opt/osv-scanner/db /tmp/osv-db-dummy \
  && printf '%s\n' 'requests==2.19.1' \
       > /tmp/osv-db-dummy/requirements.txt \
@@ -167,8 +120,6 @@ RUN mkdir -p /opt/osv-scanner/db /tmp/osv-db-dummy \
  && rm -rf /tmp/osv-db-dummy /tmp/osv-db-dummy.log
 ENV OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=/opt/osv-scanner/db
 
-# Scans run as this non-root user by default. The harness also passes
-# the host user's uid/gid explicitly; either way, never root.
 RUN useradd --create-home --uid 10001 scanner
 USER scanner
 

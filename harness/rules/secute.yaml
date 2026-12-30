@@ -1,19 +1,3 @@
-# SeCute's own supplemental Opengrep rules.
-#
-# The upstream opengrep-rules set (pinned separately, see
-# Dockerfile.scanner) under-detects two classic PHP shapes, confirmed
-# against DVWA in docs/field-test-2026-12-02.md: reflected XSS where
-# the page is assembled into an HTML fragment string instead of being
-# echoed directly, and open redirects built from request data. These
-# two taint rules cover those shapes. They were validated against
-# DVWA's per-level sources: they fire on the low/medium/high variants
-# and stay silent on the hardened "impossible" variants of the same
-# modules (where the value is escaped or rebuilt from an allow-list).
-#
-# The file is copied into the scanner image as the "secute" config
-# directory inside the upstream rules tree, so rule IDs surface in
-# reports as secute.php.security.* (the directory name is prepended
-# by Opengrep). Its SHA256 is recorded in each report's provenance.
 rules:
   - id: php.security.xss.tainted-output
     languages: [php]
