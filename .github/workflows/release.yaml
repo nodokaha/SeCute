@@ -1,10 +1,5 @@
 name: Release
 
-# Push a version tag (e.g. v0.1.0) to build the four tools as
-# static Linux binaries and publish them on the GitHub Release
-# page with checksums. The tag must match the version in every
-# crate's Cargo.toml; the release refuses to build otherwise.
-
 on:
   push:
     tags: ["v*"]
