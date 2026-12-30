@@ -1,7 +1,3 @@
-//! Ports of tests/test_newsroom.py: feed parsing and the
-//! draft/approve/render lifecycle gate — a draft must never reach
-//! the rendered site.
-
 use secute_newsroom as nr;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -40,7 +36,6 @@ json!({"vulnerabilities": [
 const RESPONSE: &str = "<<<ARTICLE\n# テスト記事\n\n本文です。\n\n## 出典\n\n- https://example.jp/wr#1\nARTICLE>>>\n<<<POST\nテスト投稿です #セキュリティ\nPOST>>>";
 
 fn now_epoch() -> i64 {
-// 2026-12-02T03:00:00Z, the Python test's NOW.
 nr::days_from_civil(2026, 12, 2) * 86_400 + 3 * 3600
 }
 

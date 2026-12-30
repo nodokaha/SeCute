@@ -1,7 +1,3 @@
-//! CLI for the SeCute newsroom, parsed with clap: subcommands
-//! collect / prompt / draft / save / approve / render, matching
-//! the original CLI's flags and defaults.
-
 use clap::{Parser, Subcommand};
 use secute_newsroom as nr;
 use std::path::{Path, PathBuf};
@@ -9,8 +5,7 @@ use std::path::{Path, PathBuf};
 #[derive(Parser)]
 #[command(name = "newsroom", version, about = "SeCute newsroom: turn public security news into published writing (collect, draft, human approval, render)")]
 struct Cli {
-    /// Newsroom base directory (articles/ and queue/ live there)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "Newsroom base directory (articles/ and queue/ live there)")]
     base: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -18,63 +13,49 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Collect recent items from the public feeds
+    #[command(about = "Collect recent items from the public feeds")]
     Collect {
-        /// Look back this many hours
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 24, help = "Look back this many hours")]
         hours: i64,
-        /// Write items.json here instead of the default work dir
-        #[arg(long)]
+        #[arg(long, help = "Write items.json here instead of the default work dir")]
         out: Option<PathBuf>,
     },
-    /// Build the drafting prompt from collected items (offline)
+    #[command(about = "Build the drafting prompt from collected items (offline)")]
     Prompt {
-        /// Path to items.json from collect
-        #[arg(long)]
+        #[arg(long, help = "Path to items.json from collect")]
         items: PathBuf,
-        /// Cap on items included in the prompt
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 4, help = "Cap on items included in the prompt")]
         max_items: usize,
-        /// Write the prompt here instead of stdout
-        #[arg(long)]
+        #[arg(long, help = "Write the prompt here instead of stdout")]
         out: Option<PathBuf>,
     },
-    /// Draft articles with the configured LLM endpoint
+    #[command(about = "Draft articles with the configured LLM endpoint")]
     Draft {
-        /// Path to items.json from collect
-        #[arg(long)]
+        #[arg(long, help = "Path to items.json from collect")]
         items: PathBuf,
-        /// Cap on items drafted
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 4, help = "Cap on items drafted")]
         max_items: usize,
-        /// Write the raw response here
-        #[arg(long)]
+        #[arg(long, help = "Write the raw response here")]
         out: Option<PathBuf>,
     },
-    /// Save a drafted response as article files (born as drafts)
+    #[command(about = "Save a drafted response as article files (born as drafts)")]
     Save {
-        /// Path to the response text to save
-        #[arg(long)]
+        #[arg(long, help = "Path to the response text to save")]
         response: PathBuf,
-        /// Path to items.json the draft was made from
-        #[arg(long)]
+        #[arg(long, help = "Path to items.json the draft was made from")]
         items: PathBuf,
-        /// Cap on articles saved
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 4, help = "Cap on articles saved")]
         max_items: usize,
     },
-    /// Approve one article for publication
+    #[command(about = "Approve one article for publication")]
     Approve {
-        /// Article file name
+        #[arg(help = "Article file name")]
         article: String,
     },
-    /// Render approved articles to the static site
+    #[command(about = "Render approved articles to the static site")]
     Render,
 }
 
-/// Default --base: probe for the newsroom directory relative to
-/// the executable (the Python version defaults to its own file's
-/// directory, which holds articles/ and queue/).
 fn default_base(exe_dir: &Path) -> PathBuf {
     let candidates = [
         exe_dir.join("../../../newsroom"),

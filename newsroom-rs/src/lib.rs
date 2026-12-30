@@ -1,18 +1,3 @@
-//! SeCute newsroom — Rust port of newsroom/newsroom.py.
-//!
-//! Pipeline: collect -> prompt -> (external LLM) -> save ->
-//! approve -> render / post queue. Articles are born with status
-//! "draft"; only a human flipping them to "approved" makes them
-//! eligible for rendering and posting. The drafting step stays
-//! split (prompt / save) and the `draft` subcommand talks to any
-//! OpenAI-compatible endpoint configured purely by environment
-//! variables; the tool never stores credentials.
-//!
-//! Unlike the Python original (standard library only), this port
-//! uses serde_json, regex and quick-xml: Rust's std has no JSON,
-//! regex or XML support, and those three are the smallest crates
-//! that cover them faithfully.
-
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -29,8 +14,6 @@ pub const KEV_URL: &str =
 pub const KEV_CATALOG: &str =
     "https://www.cisa.gov/known-exploited-vulnerabilities-catalog";
 pub const USER_AGENT: &str = "SeCute-newsroom (public security news collector)";
-
-// ---------------------------------------------------------------- time
 
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y_adj = if m <= 2 { y - 1 } else { y };
@@ -103,7 +86,6 @@ pub fn now_epoch_micros() -> (i64, u32) {
     (dur.as_secs() as i64, dur.subsec_micros())
 }
 
-/// Python: datetime.now(timezone.utc).isoformat()
 pub fn now_utc_iso() -> String {
     let (epoch, micros) = now_epoch_micros();
     let p = parts_from_epoch(epoch, micros);
@@ -118,7 +100,6 @@ pub fn now_utc_iso() -> String {
     )
 }
 
-/// Python: datetime.now().astimezone().date().isoformat()
 pub fn today_local_iso() -> String {
     let (epoch, _) = now_epoch_micros();
     let p = parts_from_epoch(epoch + local_offset_seconds(), 0);
@@ -129,8 +110,6 @@ pub fn now_utc_epoch() -> i64 {
     now_epoch_micros().0
 }
 
-/// A parsed ISO-8601 date/datetime, keeping the local fields as
-/// written plus the UTC epoch for comparisons.
 pub struct IsoTime {
     pub epoch: i64,
     pub micros: u32,
@@ -202,7 +181,6 @@ pub fn parse_iso(s: &str) -> Option<IsoTime> {
 }
 
 impl IsoTime {
-    /// Python: aware datetime .isoformat()
     pub fn isoformat(&self) -> String {
         let p = &self.local;
         let frac = if p.micros != 0 {
@@ -235,12 +213,6 @@ impl IsoTime {
     }
 }
 
-// ---------------------------------------------------------------- http
-
-/// Minimal HTTP(S) client with urllib's observable behavior for
-/// this tool's needs: UA header, redirects followed on GET,
-/// chunked or Content-Length bodies. HTTPS goes through the
-/// openssl CLI, as elsewhere in SeCute.
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     fetch_inner(url, None, &[], 60, 5)
 }
@@ -374,11 +346,6 @@ fn raw_exchange(
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("openssl spawn failed: {e}"))?;
-        // Read both pipes concurrently (a 2 MB feed would fill a
-        // pipe buffer and deadlock a wait-then-read pattern), and
-        // enforce the caller's timeout: Python's urllib raises on
-        // timeout=60, while a bare s_client would wait on the OS
-        // connect timeout (~minutes) with no way back.
         let mut stdout_pipe = child.stdout.take().unwrap();
         let mut stderr_pipe = child.stderr.take().unwrap();
         let t_out = std::thread::spawn(move || {
@@ -523,8 +490,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|w| w == needle)
 }
 
-// ---------------------------------------------------------------- collect
-
 const RSS_NS: &str = "http://purl.org/rss/1.0/";
 const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
 
@@ -536,23 +501,19 @@ fn item_map(pairs: Vec<(&str, Value)>) -> Value {
     Value::Object(m)
 }
 
-/// RSS 1.0: items are siblings of channel, namespaced.
 pub fn parse_jpcert_rdf(data: &[u8], since_epoch: i64) -> Result<Vec<Value>, String> {
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
     let text = String::from_utf8_lossy(data).into_owned();
     let mut reader = Reader::from_str(&text);
-    // quick-xml does not trim text by default, matching ElementTree.
     let mut buf = Vec::new();
-    // Namespace scope stack: each open element pushes its xmlns map.
     let mut ns_stack: Vec<HashMap<String, String>> = vec![HashMap::new()];
     let mut depth = 0usize;
     let mut items: Vec<Value> = Vec::new();
-    // Current item capture state.
     let mut in_item = false;
     let mut item_depth = 0usize;
     let mut fields: HashMap<String, String> = HashMap::new();
-    let mut capture: Option<String> = None; // field being captured
+    let mut capture: Option<String> = None;
     let mut capture_buf = String::new();
 
     let resolve = |qname: &str,
@@ -696,8 +657,6 @@ pub fn parse_kev(data: &[u8], since_epoch: i64) -> Result<Vec<Value>, String> {
             Some(t) => t,
             None => continue,
         };
-        // Python: added.replace(tzinfo=timezone.utc) — naive epochs
-        // here are already computed as if UTC.
         if added.epoch < since_epoch {
             continue;
         }
@@ -729,8 +688,6 @@ pub fn parse_kev(data: &[u8], since_epoch: i64) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
-/// Python html.unescape, covering numeric references and the
-/// common named entities found in the target pages.
 pub fn html_unescape(text: &str) -> String {
     let re = Regex::new(r"&(#\d+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);").unwrap();
     re.replace_all(text, |caps: &regex::Captures| {
@@ -769,7 +726,6 @@ pub fn strip_tags(page: &str) -> String {
     ws.replace_all(&unescaped, " ").trim().to_string()
 }
 
-/// Weekly Report pages carry one <a name="N"> section per item.
 pub fn extract_section(page: &str, anchor: &str) -> String {
     let chars: Vec<char> = page.chars().collect();
     let needle: Vec<char> = format!("name=\"{anchor}\"").chars().collect();
@@ -786,7 +742,6 @@ pub fn extract_section(page: &str, anchor: &str) -> String {
         Some(g) => chars[g + 1..].to_vec(),
         None => chars[m_start..].to_vec(),
     };
-    // Search for the next <a name="N" anchor in rest[10:].
     let pat_prefix: Vec<char> = "<a name=\"".chars().collect();
     let mut seg_end = rest.len().min(8000);
     if rest.len() > 10 {
@@ -820,8 +775,6 @@ fn find_chars(haystack: &[char], needle: &[char]) -> Option<usize> {
         .find(|&i| &haystack[i..i + needle.len()] == needle)
 }
 
-/// Fetch each linked Weekly Report page once and replace thin
-/// RSS summaries with the item's actual section text.
 pub fn enrich_jpcert(items: &mut [Value]) {
     let mut pages: HashMap<String, Option<String>> = HashMap::new();
     for idx in 0..items.len() {
@@ -921,8 +874,6 @@ pub fn cmd_collect(base: &Path, hours: i64, out: Option<&Path>) -> i32 {
     0
 }
 
-// ---------------------------------------------------------------- prompt
-
 pub const PROMPT_TEMPLATE: &str = r#"あなたは一般向けセキュリティニュースの書き手です。以下の素材だけを
 使って、今日のまとめ記事を Markdown で書いてください。
 
@@ -1012,8 +963,6 @@ pub fn cmd_prompt(items_path: &Path, max_items: usize, out: Option<&Path>) -> i3
     0
 }
 
-// ---------------------------------------------------------------- draft
-
 pub fn chat_completion(
     base_url: &str,
     model: &str,
@@ -1098,9 +1047,6 @@ pub fn cmd_draft(
     0
 }
 
-// ---------------------------------------------------------------- save
-
-/// X counts CJK characters as 2.
 pub fn weighted_len(text: &str) -> usize {
     text.chars()
         .map(|c| if (c as u32) > 0x2E7F { 2 } else { 1 })
@@ -1221,20 +1167,12 @@ pub fn cmd_save(
     0
 }
 
-// ---------------------------------------------------------------- articles
-
-/// Parse a front-matter article file into ordered metadata + body.
-/// Returns a JSON object mirroring the Python dict: front-matter
-/// keys in file order (source accumulates into an array), then
-/// "body" and "slug".
 pub fn read_article(path: &Path) -> Value {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut meta = Map::new();
     meta.insert("source".into(), Value::Array(vec![]));
     let mut body = text.clone();
     if let Some(rest) = text.strip_prefix("---\n") {
-        // Python: head, _, body = rest.partition("\n---\n") — with
-        // no separator, head is the whole rest and body is "".
         let (head, body_after) = match rest.find("\n---\n") {
             Some(idx) => (&rest[..idx], rest[idx + 5..].to_string()),
             None => (rest, String::new()),
@@ -1307,9 +1245,6 @@ pub fn cmd_approve(base: &Path, article: &str) -> i32 {
     0
 }
 
-// ---------------------------------------------------------------- render
-
-/// Python html.escape (quote=True).
 pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1370,8 +1305,6 @@ pub fn md_to_html(md: &str) -> String {
 pub const PAGE: &str = "<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"utf-8\">\n<title>{title}</title></head><body>\n{body}\n</body></html>\n";
 
 pub fn render_page(title: &str, body: &str) -> String {
-    // Python str.format substitutes template slots only; values
-    // are inserted verbatim even if they contain "{title}" etc.
     match PAGE.split_once("{body}") {
         Some((head, tail)) => {
             format!("{}{}{}", head.replace("{title}", title), body, tail)
