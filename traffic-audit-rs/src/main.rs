@@ -1,6 +1,3 @@
-//! CLI for the SeCute traffic audit, parsed with clap: `run` and
-//! `demo` subcommands with the original flags and summary output.
-
 use clap::{Parser, Subcommand};
 use secute_traffic_audit as ta;
 use std::path::PathBuf;
@@ -14,39 +11,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the built-in demo (fake app, fake API) and report on it
+    #[command(about = "Run the built-in demo (fake app, fake API) and report on it")]
     Demo {
-        /// Output base directory (a timestamped subdirectory is created)
-        #[arg(long, default_value = "results")]
+        #[arg(long, default_value = "results", help = "Output base directory (a timestamped subdirectory is created)")]
         out: String,
     },
-    /// Run a target command through the audit proxy
+    #[command(about = "Run a target command through the audit proxy")]
     Run {
-        /// Output base directory (a timestamped subdirectory is created)
-        #[arg(long, default_value = "results")]
+        #[arg(long, default_value = "results", help = "Output base directory (a timestamped subdirectory is created)")]
         out: String,
-        /// Allowed destination host (repeatable). Giving at least
-        /// one switches on allowlist judgement; none means no list.
-        #[arg(long = "allow")]
+        #[arg(long = "allow", help = "Allowed destination host (repeatable). Giving at least one switches on allowlist judgement; none means no list.")]
         allow: Option<Vec<String>>,
-        /// Directory holding the target app's source (for context)
-        #[arg(long)]
+        #[arg(long, help = "Directory holding the target app's source (for context)")]
         source: Option<PathBuf>,
-        /// Disable TLS interception (blind tunnels only)
-        #[arg(long = "no-mitm")]
+        #[arg(long = "no-mitm", help = "Disable TLS interception (blind tunnels only)")]
         no_mitm: bool,
-        /// Map a host name to another host (repeatable, HOST=REPLACEMENT)
-        #[arg(long = "map-host")]
+        #[arg(long = "map-host", help = "Map a host name to another host (repeatable, HOST=REPLACEMENT)")]
         map_host: Vec<String>,
-        /// Overall run timeout in seconds
-        #[arg(long, default_value_t = 300)]
+        #[arg(long, default_value_t = 300, help = "Overall run timeout in seconds")]
         timeout: u64,
-        /// Explicitly allow running the target directly on the host.
-        /// This is not a sandbox; use only with trusted, disposable targets.
-        #[arg(long)]
+        #[arg(long, help = "Explicitly allow running the target directly on the host. This is not a sandbox; use only with trusted, disposable targets.")]
         unsafe_host_execution: bool,
-        /// Target command and its arguments, given after --
-        #[arg(last = true, allow_hyphen_values = true)]
+        #[arg(last = true, allow_hyphen_values = true, help = "Target command and its arguments, given after --")]
         command: Vec<String>,
     },
 }

@@ -1,23 +1,3 @@
-//! SeCute traffic audit — Rust port of harness/traffic_audit.py.
-//!
-//! An original, dependency-light egress proxy that checks what a
-//! target application actually sends over the network. Synthetic
-//! canary values are planted in the target through the environment;
-//! a deterministic detector flags canary egress, sensitive fields
-//! or credential headers to non-allowlisted destinations, unknown
-//! destinations and plaintext transport. Reports and captures carry
-//! ids, names and SHA256 hashes only — never canary values, header
-//! secrets or bodies.
-//!
-//! HTTPS inspection uses a throwaway local CA minted with the
-//! openssl CLI. CONNECT tunnels that cannot be inspected are
-//! relayed blind and recorded as uninspected, never as clean.
-//!
-//! Port notes: Rust's std has no TLS, so MITM termination bridges
-//! the client connection to an `openssl s_server` subprocess (the
-//! plaintext side is its stdio), and upstream HTTPS uses
-//! `openssl s_client` streams. The proxy binds to 127.0.0.1 only.
-
 use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -58,8 +38,6 @@ pub fn sha256_hex_str(text: &str) -> String {
     sha256_hex(text.as_bytes())
 }
 
-// ---------------------------------------------------------------- time
-
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y_adj = if m <= 2 { y - 1 } else { y };
     let era = y_adj.div_euclid(400);
@@ -98,7 +76,6 @@ fn local_offset_seconds() -> i64 {
     })
 }
 
-/// Python: datetime.now().isoformat(timespec="seconds") — naive local.
 pub fn now_iso_seconds() -> String {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -130,8 +107,6 @@ fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// urllib.parse.quote(text, safe=""): percent-encode every byte
-/// except the unreserved set (letters, digits, _ . - ~).
 pub fn quote(text: &str) -> String {
     let mut out = String::new();
     for &b in text.as_bytes() {
@@ -144,8 +119,6 @@ pub fn quote(text: &str) -> String {
     }
     out
 }
-
-// ---------------------------------------------------------------- canaries
 
 pub fn canary_env(id: &str) -> &'static str {
     match id {
@@ -200,8 +173,6 @@ pub fn redact_text(text: &str, canaries: &[Value]) -> String {
     out
 }
 
-/// Redact canaries and common credential patterns before persisting target logs.
-/// Arbitrary application secrets cannot be reliably identified; logs remain sensitive.
 pub fn redact_target_log(text: &str, canaries: &[Value]) -> String {
     let mut out = redact_text(text, canaries);
     static AUTH: OnceLock<Regex> = OnceLock::new();
@@ -219,7 +190,6 @@ pub fn redact_target_log(text: &str, canaries: &[Value]) -> String {
     key_value.replace_all(&out, "$1<redacted>").into_owned()
 }
 
-/// Build a minimal environment; never inherit CI, cloud or user secrets.
 pub fn build_target_env(
     proxy_url: &str,
     ca_cert: Option<&Path>,
@@ -263,8 +233,6 @@ pub fn build_target_env(
     env
 }
 
-// ---------------------------------------------------------------- records
-
 #[derive(Clone, Default)]
 pub struct Record {
     pub time: String,
@@ -274,7 +242,7 @@ pub struct Record {
     pub port: u16,
     pub path: String,
     pub query: String,
-    pub headers: Vec<(String, String)>, // lowercased keys, insertion order
+    pub headers: Vec<(String, String)>,
     pub field_names: Vec<String>,
     pub body: Vec<u8>,
     pub status: Option<u32>,
@@ -303,8 +271,6 @@ pub fn make_record(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Record {
-    // Python dict semantics: lowercased keys, later duplicates
-    // overwrite the value but keep the first position.
     let mut hdrs: Vec<(String, String)> = Vec::new();
     for (k, v) in headers {
         let low = k.to_lowercase();
@@ -338,7 +304,6 @@ pub fn make_record(
     }
 }
 
-/// Field *names* only, from a JSON or form-encoded body.
 pub fn extract_field_names(body: &[u8], content_type: &str) -> Vec<String> {
     let mut names = Vec::new();
     if body.is_empty() {
@@ -404,7 +369,6 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// parse_qsl(text, keep_blank_values=True), keys only.
 fn parse_qsl_keys(text: &str) -> Vec<String> {
     let mut keys = Vec::new();
     for pair in text.split('&') {
@@ -439,7 +403,6 @@ pub fn is_sensitive_field(name: &str) -> bool {
     sensitive_patterns().iter().any(|p| p.is_match(&low))
 }
 
-/// True/False when an allowlist is given, None when there is none.
 pub fn host_allowed(host: &str, allowlist: Option<&[String]>) -> Option<bool> {
     let allowlist = allowlist?;
     let host = host.to_lowercase();
@@ -456,8 +419,6 @@ pub fn host_allowed(host: &str, allowlist: Option<&[String]>) -> Option<bool> {
     Some(false)
 }
 
-// ---------------------------------------------------------------- detection
-
 fn base_map(record: &Record) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("host".into(), Value::String(record.host.clone()));
@@ -468,9 +429,6 @@ fn base_map(record: &Record) -> Map<String, Value> {
     m
 }
 
-/// Deterministic detection. Returns (findings, observations).
-/// Findings never contain canary values or field values: ids,
-/// names, hashes and destinations only.
 pub fn inspect_record(
     record: &Record,
     canaries: &[Value],
@@ -494,7 +452,6 @@ pub fn inspect_record(
         ("headers", headers_text),
         ("body", String::from_utf8_lossy(&record.body).into_owned()),
     ];
-    // Canary egress.
     for c in canaries {
         let value = c["value"].as_str().unwrap_or("");
         let encoded = quote(value);
@@ -534,7 +491,6 @@ pub fn inspect_record(
             findings.push(Value::Object(entry));
         }
     }
-    // Sensitive fields / credential headers to third parties.
     let mut sensitive: Vec<String> = record
         .field_names
         .iter()
@@ -589,7 +545,6 @@ pub fn inspect_record(
         );
         observations.push(Value::Object(o));
     }
-    // Plaintext transport of anything sensitive.
     let has_canary_finding = findings.iter().any(|f| {
         f.get("type").and_then(Value::as_str) == Some("canary_egress")
     });
@@ -604,7 +559,6 @@ pub fn inspect_record(
     (findings, observations)
 }
 
-/// json.dumps(item, sort_keys=True) equivalent for dedupe keys.
 fn canonical_json(v: &Value) -> String {
     match v {
         Value::Object(m) => {
@@ -672,12 +626,8 @@ pub fn analyze_records(
     (findings, observations)
 }
 
-// ---------------------------------------------------------------- source map
-
-/// Find host / path / field-name mentions in a source tree.
 pub fn map_to_source(source_dir: &Path, terms: &[String], limit: usize) -> Vec<Value> {
     let mut matches = Vec::new();
-    // dict.fromkeys dedupe, then keep terms of length >= 3.
     let mut uniq: Vec<String> = Vec::new();
     for t in terms {
         if !uniq.contains(t) {
@@ -707,9 +657,6 @@ pub fn map_to_source(source_dir: &Path, terms: &[String], limit: usize) -> Vec<V
             Err(_) => return false,
         };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        // os.walk yields dirs and files separately; process files
-        // of this level first, then descend (order within a level
-        // is filesystem order in both implementations).
         paths.sort_by_key(|p| !p.is_file());
         for path in paths {
             if path.is_dir() {
@@ -769,8 +716,6 @@ pub fn map_to_source(source_dir: &Path, terms: &[String], limit: usize) -> Vec<V
     matches
 }
 
-// ---------------------------------------------------------------- CA
-
 pub fn run_openssl(args: &[&str]) -> Result<(), String> {
     let out = Command::new("openssl")
         .args(args)
@@ -828,7 +773,6 @@ impl CaManager {
         Ok(())
     }
 
-    /// Per-host (crt, key) signed by the audit CA, cached.
     pub fn leaf_for(&self, host: &str) -> Result<(PathBuf, PathBuf), String> {
         {
             let cache = self.leaf_cache.lock().unwrap();
@@ -889,8 +833,6 @@ pub fn set_mode_600(path: &Path) {
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
 
-// ---------------------------------------------------------------- proxy
-
 pub struct Recorder {
     pub records: Mutex<Vec<Arc<Mutex<Record>>>>,
 }
@@ -918,8 +860,6 @@ impl Recorder {
     }
 }
 
-/// A chunk-fed buffered reader: turns any Read into a channel of
-/// chunks so every read carries a deadline (pipes have no timeouts).
 pub struct Source {
     rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     buf: Vec<u8>,
@@ -976,8 +916,6 @@ impl Source {
         }
     }
 
-    /// Read until the header terminator; returns the head without
-    /// the trailing blank line. None on EOF before any byte.
     pub fn read_head(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
         let mut acc: Vec<u8> = Vec::new();
         loop {
@@ -1055,8 +993,6 @@ impl Source {
         left
     }
 
-    /// Return the next available chunk (possibly short). An empty
-    /// vec means EOF or timeout.
     pub fn read_some(&mut self, timeout: Duration) -> Vec<u8> {
         if self.pos < self.buf.len() {
             let out = self.buf[self.pos..].to_vec();
@@ -1101,8 +1037,6 @@ fn header_get_pairs<'a>(headers: &'a [(String, String)], name: &str) -> Option<&
         .map(|(_, v)| v.as_str())
 }
 
-/// _filter_headers: drop hop-by-hop, proxy-*, host, content-length.
-/// Dict semantics with original-case keys.
 pub fn filter_headers(items: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (k, v) in items {
@@ -1217,8 +1151,6 @@ fn read_request_body(
     }
 }
 
-// ---------------------------------------------------------------- http core
-
 pub struct SplitUrl {
     pub scheme: String,
     pub host: String,
@@ -1227,14 +1159,12 @@ pub struct SplitUrl {
     pub query: String,
 }
 
-/// urllib.parse.urlsplit for the forms a proxy sees.
 pub fn split_url(target: &str) -> SplitUrl {
     let (scheme, rest) = match target.split_once("://") {
         Some((s, r)) if !s.contains('/') => (s.to_lowercase(), r.to_string()),
         _ => (String::new(), target.to_string()),
     };
     if scheme.is_empty() {
-        // origin-form: path?query
         let (path, query) = split_path_query(&rest);
         return SplitUrl {
             scheme,
@@ -1438,7 +1368,6 @@ fn read_upstream_response(
             )
             .unwrap_or(0);
             if size == 0 {
-                // trailer lines until the blank line
                 loop {
                     let trailer = source.read_line(UPSTREAM_TIMEOUT)?;
                     if trailer.is_empty() {
@@ -1449,7 +1378,7 @@ fn read_upstream_response(
             }
             let data = source.read_exact(size, UPSTREAM_TIMEOUT)?;
             out.extend_from_slice(&data);
-            let _ = source.read_exact(2, UPSTREAM_TIMEOUT); // CRLF
+            let _ = source.read_exact(2, UPSTREAM_TIMEOUT);
         }
         out
     } else if let Some(len) = header_get_pairs(&headers, "content-length")
@@ -1549,7 +1478,6 @@ fn upstream_request(
         let req = request.clone();
         let writer = std::thread::spawn(move || {
             let _ = stdin.write_all(&req);
-            // dropping stdin half-closes the request side
         });
         let stdout = child.stdout.take().unwrap();
         let mut source = Source::from_reader(stdout);
@@ -1584,8 +1512,6 @@ fn upstream_request(
     }
 }
 
-// ---------------------------------------------------------------- CONNECT
-
 fn handle_connect(
     mut stream: TcpStream,
     source: Source,
@@ -1597,17 +1523,12 @@ fn handle_connect(
         (h, p.unwrap_or(443))
     };
     if cfg.mitm && cfg.ca.is_some() {
-        // Setup (leaf cert + s_server + bridge connect) consumes no
-        // client bytes, so a setup failure can still fall back to a
-        // blind tunnel with the buffered source intact — the same
-        // failure class the Python version falls back on (its CA /
-        // wrap errors happen before any request is read).
         match mitm_setup(&host, &cfg) {
             Ok(session) => {
                 let _ = mitm_run(&mut stream, source, session, &host, port, &cfg);
                 return Ok(());
             }
-            Err(_) => { /* fall through to a blind tunnel */ }
+            Err(_) => {   }
         }
     }
     blind_tunnel(stream, source, &host, port, &cfg)
@@ -1679,7 +1600,6 @@ fn blind_tunnel(
     };
     let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
     let _ = upstream.set_read_timeout(Some(IO_TIMEOUT));
-    // client -> upstream pump (continues from the buffered source)
     let rec_in = record.clone();
     let mut upstream_w = upstream.try_clone().map_err(|e| e.to_string())?;
     let client_to_up = std::thread::spawn(move || {
@@ -1695,7 +1615,6 @@ fn blind_tunnel(
         }
         let _ = upstream_w.shutdown(std::net::Shutdown::Write);
     });
-    // upstream -> client in this thread
     let mut upstream_r = upstream.try_clone().map_err(|e| e.to_string())?;
     let mut client_w = stream.try_clone().map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 65_536];
@@ -1722,12 +1641,9 @@ struct MitmSession {
     server_sock: TcpStream,
 }
 
-/// Prepare a MITM session: leaf cert for the host plus an
-/// `openssl s_server` holding it, with the bridge socket connected.
 fn mitm_setup(host: &str, cfg: &ProxyConfig) -> Result<MitmSession, String> {
     let ca = cfg.ca.as_ref().ok_or("no CA")?;
     let (crt, key) = ca.leaf_for(host)?;
-    // Reserve then release an ephemeral port for s_server.
     let probe = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let s_port = probe.local_addr().map_err(|e| e.to_string())?.port();
     drop(probe);
@@ -1770,9 +1686,6 @@ fn mitm_setup(host: &str, cfg: &ProxyConfig) -> Result<MitmSession, String> {
     })
 }
 
-/// Run a prepared MITM session: pump the client's TLS bytes to the
-/// s_server bridge, answer the 200, and serve the decrypted
-/// request(s) from the subprocess's stdio.
 fn mitm_run(
     stream: &mut TcpStream,
     mut source: Source,
@@ -1783,7 +1696,6 @@ fn mitm_run(
 ) -> Result<(), String> {
     let mut child = session.child;
     let mut server_sock = session.server_sock;
-    // Raw pumps between the client and the s_server socket.
     let stop = Arc::new(AtomicBool::new(false));
     let stop_a = stop.clone();
     let mut server_w = server_sock.try_clone().map_err(|e| e.to_string())?;
@@ -1827,7 +1739,6 @@ fn mitm_run(
             }
         }
     });
-    // Plaintext side: s_server's stdio.
     let plain_out = child.stdout.take().unwrap();
     let mut plain_in = child.stdin.take().unwrap();
     let mut plain_source = Source::from_reader(plain_out);
@@ -1858,10 +1769,6 @@ fn mitm_run(
         );
         Ok(())
     })();
-    // The response travels one async hop (s_server) further than
-    // in the Python version, where it is written straight into the
-    // TLS stream. Wait until the pump has forwarded bytes and gone
-    // quiet (max ~2 s) before tearing the bridge down.
     if result.is_ok() {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1884,8 +1791,6 @@ fn mitm_run(
     let _ = server_to_client.join();
     result
 }
-
-// ---------------------------------------------------------------- writers
 
 pub fn capture_entry(record: &Record, canaries: &[Value]) -> Value {
     let mut headers = Map::new();
@@ -2056,8 +1961,6 @@ pub fn write_outputs(
     report
 }
 
-// ---------------------------------------------------------------- runner
-
 pub fn parse_host_map(items: &[String]) -> HashMap<String, (String, u16)> {
     let mut host_map = HashMap::new();
     for item in items {
@@ -2074,7 +1977,6 @@ pub fn parse_host_map(items: &[String]) -> HashMap<String, (String, u16)> {
     host_map
 }
 
-/// Run `command` with its traffic routed through the audit proxy.
 pub fn run_target(
     command: &[String],
     out_dir: &Path,
@@ -2226,10 +2128,6 @@ pub fn run_target(
     )
 }
 
-// ---------------------------------------------------------------- demo
-
-/// A tiny recording HTTP upstream used by the demo (the Python
-/// version's _demo_upstream): replies {"ok": true} to everything.
 pub struct FixtureServer {
     pub port: u16,
     stop: Arc<AtomicBool>,
@@ -2319,10 +2217,6 @@ post("http://tracker.example/collect",
 print("demo client done")
 "#;
 
-/// Self-contained check: a fake app talks to an allowed API and to
-/// an unlisted tracker; only the tracker traffic may be flagged.
-/// The fake app is the same Python script the original demo runs
-/// (via python3 instead of sys.executable).
 pub fn run_demo(out_dir: &Path) -> Value {
     let api = start_fixture_server();
     let tracker = start_fixture_server();

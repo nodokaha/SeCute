@@ -1,12 +1,3 @@
-//! Ports of tests/test_traffic.py: the detector, the source
-//! mapper, the redaction invariant, a blind CONNECT tunnel, HTTPS
-//! MITM end to end, and the built-in demo.
-//!
-//! The MITM test drives the Rust proxy with Python fixtures (an
-//! ssl upstream and an http.client tunnel client) — the same
-//! fixture code the Python test uses inline; the proxy under test
-//! is the Rust one.
-
 use secute_traffic_audit as ta;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -111,7 +102,7 @@ fn canaries_are_unique_and_recognisable() {
         .iter()
         .filter(|v| v.to_lowercase().contains("canary"))
         .count();
-    assert_eq!(marked, values.len() - 1); // the phone number is unmarked
+    assert_eq!(marked, values.len() - 1);
     assert!(canaries
         .iter()
         .all(|c| c["sha256"].as_str().unwrap() != c["value"].as_str().unwrap()));
@@ -200,7 +191,6 @@ fn source_mapping() {
 
 #[test]
 fn blind_connect_tunnel_is_recorded_as_uninspected() {
-    // A trivial TCP echo server as the tunnel target.
     let echo = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let echo_port = echo.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -310,7 +300,7 @@ fn wait_for_file(path: &Path, secs: u64) -> String {
 #[test]
 fn mitm_https_is_decrypted_and_detected() {
     if ta::openssl_version().is_none() {
-        return; // openssl CLI not available
+        return;
     }
     let dir = temp_dir("mitm");
     let ca = ta::CaManager::new(&dir.join("ca"));
@@ -403,8 +393,6 @@ fn demo_flags_only_the_tracker() {
     assert_eq!(leak_hosts, ["tracker.example"].into_iter().collect());
     assert_eq!(report["coverage"]["requests"], 3);
 
-    // Redaction invariant across everything the run writes to
-    // disk (except canaries.json, the operator's planting sheet).
     let canaries: Vec<Value> = serde_json::from_str(
         &std::fs::read_to_string(out_dir.join("canaries.json")).unwrap(),
     )
