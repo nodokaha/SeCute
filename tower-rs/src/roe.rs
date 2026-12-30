@@ -1,30 +1,3 @@
-//! Rules of engagement (RoE) as an operator-owned canonical file.
-//!
-//! The engagement record (`engagements.json`) says who authorized
-//! what, by asset, technique, and day. This module adds the finer
-//! contract that active work is checked against at execution time:
-//!
-//! - `roe.json` is the canonical rules, owned by the operator.
-//!   Tooling and agents may write a *candidate*
-//!   (`roe.candidate.json`) but never the canonical file; only the
-//!   explicit `roe adopt` step (a human action) promotes a
-//!   candidate, and replacing an existing canonical file needs an
-//!   explicit flag.
-//! - A candidate is compiled before it can be adopted: an empty
-//!   in-scope list, an empty technique list, no authorized window,
-//!   an in/out scope overlap, or a malformed window are all errors
-//!   (fail-closed). Scope entries match exactly or as a path
-//!   prefix (`entry/...`); CIDR arithmetic is deliberately not
-//!   invented here.
-//! - Execution is allowed only inside an authorized window and
-//!   outside every blackout window. Planning and reporting are not
-//!   gated; only active work is. A refusal is recorded in
-//!   `gate-events.json` with its reasons and the next resume time,
-//!   so a stopped run is never silently counted as success.
-//!
-//! When no canonical `roe.json` exists, the pre-existing
-//! engagement gate behaves exactly as before (opt-in layer).
-
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -36,9 +9,7 @@ pub const GATE_EVENTS: &str = "gate-events.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimeWindow {
-    /// Inclusive start, UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
     pub start: String,
-    /// Exclusive end, UTC ISO-8601.
     pub end: String,
 }
 
@@ -70,7 +41,6 @@ fn default_schema() -> u32 {
     1
 }
 
-/// A validated RoE with windows resolved to epoch seconds.
 #[derive(Debug, Clone)]
 pub struct CompiledRoe {
     pub roe: Roe,
@@ -82,15 +52,12 @@ pub struct CompiledRoe {
 pub struct Decision {
     pub allowed: bool,
     pub reasons: Vec<String>,
-    /// Next time execution could resume, when the refusal is
-    /// purely temporal and a future window exists.
     pub resume_at: Option<String>,
 }
 
 fn normalize_scope(entry: &str) -> String {
     let e = entry.trim().trim_end_matches('/');
     if e.contains("://") {
-        // Scheme and host are case-insensitive; keep the path as-is.
         let (scheme, rest) = e.split_once("://").unwrap();
         let (host, path) = match rest.split_once('/') {
             Some((h, p)) => (h, format!("/{p}")),
@@ -108,7 +75,6 @@ fn normalize_scope(entry: &str) -> String {
                 host = h.to_string();
             }
         }
-        // `host.` and `host` name the same server.
         let host = host.replacen(".:", ":", 1);
         let host = host.trim_end_matches('.');
         format!("{scheme}://{host}{path}")
@@ -117,8 +83,6 @@ fn normalize_scope(entry: &str) -> String {
     }
 }
 
-/// Spellings that a server may resolve differently from how they
-/// compare as text. They are refused rather than normalized.
 fn is_ambiguous(s: &str) -> bool {
     let s = s.trim();
     match s.split_once("://") {
@@ -134,8 +98,6 @@ fn is_ambiguous(s: &str) -> bool {
     }
 }
 
-/// Does `target` fall under scope `entry`? Exact match, or the
-/// entry is a path prefix of the target.
 fn scope_matches(entry: &str, target: &str) -> bool {
     let entry = normalize_scope(entry);
     let target = normalize_scope(target);
@@ -145,8 +107,6 @@ fn scope_matches(entry: &str, target: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Parse `YYYY-MM-DDTHH:MM:SSZ` (or `+00:00`) to epoch seconds.
-/// Only UTC is accepted; offsets are rejected rather than guessed.
 pub fn parse_iso_utc(s: &str) -> Option<i64> {
     let s = s.strip_suffix('Z').or_else(|| s.strip_suffix("+00:00"))?;
     let (date, time) = s.split_once('T')?;
@@ -199,8 +159,6 @@ fn compile_windows(windows: &[TimeWindow], label: &str, errors: &mut Vec<String>
     out
 }
 
-/// Validate an RoE. Any problem is an error: an RoE that cannot be
-/// compiled authorizes nothing.
 pub fn compile(roe: Roe) -> Result<CompiledRoe, Vec<String>> {
     let mut errors = Vec::new();
     if roe.schema_version != 1 {
@@ -227,11 +185,6 @@ pub fn compile(roe: Roe) -> Result<CompiledRoe, Vec<String>> {
     }
     for in_entry in &roe.in_scope {
         for out_entry in &roe.out_scope {
-            // An out_scope entry strictly inside an in_scope entry
-            // is a legitimate carve-out (check() tests exclusions
-            // first). The contradiction is an in_scope entry wholly
-            // covered by an out_scope entry: authorized and excluded
-            // at once, which would silently authorize nothing.
             if scope_matches(out_entry, in_entry) {
                 errors.push(format!(
                     "scope overlap: in_scope '{in_entry}' is wholly covered by out_scope '{out_entry}'"
@@ -263,9 +216,6 @@ impl CompiledRoe {
         self.in_authorized(at) && !self.in_blackout(at)
     }
 
-    /// Earliest future time the time windows alone would allow
-    /// execution, if any. Window boundaries are the only moments
-    /// the answer can change, so checking them is exhaustive.
     fn next_resume(&self, at: i64) -> Option<i64> {
         let mut candidates: Vec<i64> = self
             .authorized
@@ -321,8 +271,6 @@ fn load_roe(path: &Path) -> Result<Roe, String> {
     serde_json::from_str(&text).map_err(|e| format!("{} is not a valid RoE: {e}", path.display()))
 }
 
-/// Append a decision. An existing log that cannot be read is left
-/// untouched and reported, never replaced.
 fn record_gate_event(
     base: &Path,
     asset: &str,
@@ -350,9 +298,6 @@ fn record_gate_event(
     crate::save_json(&path, &Value::Array(events)).map_err(|e| fail(e.to_string()))
 }
 
-/// Execution-time gate used by active work. Absent canonical RoE
-/// keeps the engagement-only behavior; a present but invalid or
-/// refusing RoE stops execution and records why.
 pub fn gate_for_execution(base: &Path, asset_id: &str, technique: &str) -> Result<(), String> {
     let target = crate::get_asset(base, asset_id)
         .map(|a| a.target)
@@ -360,8 +305,6 @@ pub fn gate_for_execution(base: &Path, asset_id: &str, technique: &str) -> Resul
     gate_target(base, asset_id, &target, technique)
 }
 
-/// The same gate for one concrete target, for requests that go
-/// beyond the asset's registered URL.
 pub fn gate_target(base: &Path, asset_id: &str, target: &str, technique: &str) -> Result<(), String> {
     let canonical = base.join(CANONICAL);
     if !canonical.exists() {
@@ -388,10 +331,6 @@ pub fn gate_target(base: &Path, asset_id: &str, target: &str, technique: &str) -
     }
 }
 
-// ---------------------------------------------------------------- CLI
-
-/// Write a candidate RoE from `from`. This never touches the
-/// canonical file; adoption is a separate, explicit step.
 pub fn cmd_roe_propose(base: &Path, from: &Path) -> i32 {
     if from.file_name().is_some_and(|n| n == CANONICAL)
         && from.parent().is_some_and(|p| p == base)
@@ -428,9 +367,6 @@ pub fn cmd_roe_propose(base: &Path, from: &Path) -> i32 {
     }
 }
 
-/// Promote the candidate to canonical. Replacing an existing
-/// canonical RoE requires `replace`, so adoption is never a
-/// silent overwrite.
 pub fn cmd_roe_adopt(base: &Path, by: &str, replace: bool) -> i32 {
     let canonical: PathBuf = base.join(CANONICAL);
     if canonical.exists() && !replace {

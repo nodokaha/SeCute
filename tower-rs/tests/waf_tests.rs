@@ -1,9 +1,3 @@
-//! check-waf: engagement/RoE gating and result recording, using
-//! a fake wafw00f executable. No real tool and no network: the
-//! fake only prints canned JSON and records its arguments in a
-//! marker file, so a refused run can be shown never to have
-//! invoked it.
-
 use secute_tower as tower;
 use secute_tower::roe::{Roe, TimeWindow};
 use secute_tower::waf;
@@ -34,8 +28,6 @@ fn write_store(base: &Path, techniques: &[&str]) {
     }
 }
 
-/// A fake wafw00f: appends its arguments to `marker`, answers
-/// --version, and otherwise runs `body` (a shell snippet).
 fn fake_wafw00f(base: &Path, body: &str) -> (PathBuf, PathBuf) {
     let marker = base.join("invoked.log");
     let bin = base.join("fake-wafw00f");
@@ -117,12 +109,10 @@ fn authorized_run_records_detection() {
         json!("https://example.test/app/?probe=attack-like")
     );
     assert_eq!(entry["tool"]["name"], json!("wafw00f"));
-    // The unpinned tool version that ran is on record.
     assert!(entry["tool"]["version"]
         .as_str()
         .is_some_and(|v| v.starts_with("2.4.2")));
     assert!(entry["at"].as_str().is_some_and(|s| !s.is_empty()));
-    // A detection is not a finding and not a posture verdict.
     assert!(!base.join("findings.json").exists());
     assert!(!base.join("posture.json").exists());
 }
@@ -148,7 +138,6 @@ fn not_detected_is_recorded_as_not_detected_not_absent() {
 fn tool_failures_are_uninspected_and_keep_prior_record() {
     let base = temp_base("failures");
     write_store(&base, &["waf-fingerprint"]);
-    // A prior record that failures must not overwrite.
     let prior = json!({"web1": {"result": "detected", "sentinel": true}});
     tower::save_json(&base.join(waf::RECORD), &prior).unwrap();
     let prior_text = std::fs::read_to_string(base.join(waf::RECORD)).unwrap();
@@ -160,22 +149,18 @@ fn tool_failures_are_uninspected_and_keep_prior_record() {
         );
     };
 
-    // Missing executable.
     let missing = base.join("no-such-wafw00f");
     assert_eq!(waf::cmd_check_waf(&base, "web1", Some(&missing), 60), 1);
     unchanged(&base);
 
-    // Non-zero exit (e.g. an old wafw00f without -f support).
     let (bin, _) = fake_wafw00f(&base, "echo 'no such option: -f' >&2; exit 2");
     assert_eq!(waf::cmd_check_waf(&base, "web1", Some(&bin), 60), 1);
     unchanged(&base);
 
-    // Unparsable output.
     let (bin, _) = fake_wafw00f(&base, "echo 'not json at all'");
     assert_eq!(waf::cmd_check_waf(&base, "web1", Some(&bin), 60), 1);
     unchanged(&base);
 
-    // Contradictory output (detected with no name).
     let (bin, _) = fake_wafw00f(
         &base,
         r#"echo '[{"url": "https://example.test/app", "detected": true, "firewall": "None"}]'"#,
@@ -183,7 +168,6 @@ fn tool_failures_are_uninspected_and_keep_prior_record() {
     assert_eq!(waf::cmd_check_waf(&base, "web1", Some(&bin), 60), 1);
     unchanged(&base);
 
-    // Timeout: the tool is killed, the check is not a result.
     let (bin, _) = fake_wafw00f(&base, "sleep 5");
     assert_eq!(waf::cmd_check_waf(&base, "web1", Some(&bin), 1), 1);
     unchanged(&base);
@@ -220,7 +204,6 @@ fn write_roe(base: &Path, techniques: &[&str], in_scope: &str, blackout: bool) {
 
 #[test]
 fn roe_gate_refuses_out_of_window_scope_and_technique() {
-    // Blackout window covering now.
     let base = temp_base("roe-blackout");
     write_store(&base, &["waf-fingerprint"]);
     write_roe(
@@ -236,7 +219,6 @@ fn roe_gate_refuses_out_of_window_scope_and_technique() {
     assert_eq!(events[0]["allowed"], json!(false));
     assert_eq!(events[0]["technique"], json!("waf-fingerprint"));
 
-    // Asset URL outside the RoE scope.
     let base = temp_base("roe-scope");
     write_store(&base, &["waf-fingerprint"]);
     write_roe(&base, &["waf-fingerprint"], "https://other.test/app", false);
@@ -244,8 +226,6 @@ fn roe_gate_refuses_out_of_window_scope_and_technique() {
     assert_eq!(waf::cmd_check_waf(&base, "web1", Some(&bin), 60), 2);
     assert!(!marker.exists());
 
-    // RoE authorizes blackbox only: the engagement alone is not
-    // enough once a canonical RoE exists.
     let base = temp_base("roe-technique");
     write_store(&base, &["waf-fingerprint"]);
     write_roe(&base, &["blackbox"], "https://example.test/app", false);
@@ -253,7 +233,6 @@ fn roe_gate_refuses_out_of_window_scope_and_technique() {
     assert_eq!(waf::cmd_check_waf(&base, "web1", Some(&bin), 60), 2);
     assert!(!marker.exists());
 
-    // RoE that does cover it: the same run proceeds.
     let base = temp_base("roe-ok");
     write_store(&base, &["waf-fingerprint"]);
     write_roe(

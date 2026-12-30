@@ -1,5 +1,3 @@
-//! Ports of tests/test_tower.py: the authorization gate above all.
-
 use secute_tower as tower;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -54,8 +52,6 @@ fn check_web_refused_without_engagement() {
     assert!(!base.join("findings.json").exists());
 }
 
-/// One-shot HTTP stub: serves a bare 200 with a flag-less cookie,
-/// like the Python test's _Stub handler.
 fn serve_once() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -116,14 +112,12 @@ fn session_lifecycle_requires_evidence_for_solved() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["status"], "in_progress");
     assert_eq!(sessions[0]["engagement"], "eng-001");
-    // solved without evidence is refused and the session stays open
     assert_eq!(
         tower::cmd_session_finish(&base, "ses-001", "solved", "did it", ""),
         2
     );
     let sessions = tower::load_list(&base.join("sessions.json"));
     assert_eq!(sessions[0]["status"], "in_progress");
-    // solved with evidence closes the session
     assert_eq!(
         tower::cmd_session_finish(&base, "ses-001", "solved", "did it", "flag{test}"),
         0
@@ -132,7 +126,6 @@ fn session_lifecycle_requires_evidence_for_solved() {
     assert_eq!(sessions[0]["status"], "solved");
     assert_eq!(sessions[0]["evidence"], "flag{test}");
     assert!(!sessions[0]["finished_at"].as_str().unwrap().is_empty());
-    // a finished session cannot be finished again
     assert_eq!(
         tower::cmd_session_finish(&base, "ses-001", "partial", "", ""),
         1
@@ -163,7 +156,6 @@ fn import_report_normalizes_harness_findings() {
     assert_eq!(ledger.len(), 1);
     assert_eq!(ledger[0]["source"], "harness:opengrep");
     assert_eq!(ledger[0]["severity"], "high");
-    // importing the same report again adds nothing new
     assert_eq!(tower::import_report(&base, "web1", &path), 0);
     assert_eq!(tower::load_list(&base.join("findings.json")).len(), 1);
 }

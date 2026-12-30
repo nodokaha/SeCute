@@ -1,20 +1,3 @@
-//! Evidence pack: an explicitly selected set of files, zipped
-//! with an index and checksums.
-//!
-//! Deliberate constraints, mirroring the rest of the tower:
-//! - Only files named on the command line are included. There is
-//!   no directory sweep, so nothing rides along by accident.
-//! - Count and total-size limits are enforced before writing.
-//! - Symlinks, non-regular files, duplicate archive names, and
-//!   names that would collide with the generated `INDEX.md` /
-//!   `SHA256SUMS` are refused.
-//! - Nothing is redacted. The pack says so, in `INDEX.md` and on
-//!   the console, because a pack that looks sanitized but is not
-//!   would be worse than no pack.
-//! - The ZIP is written directly (stored, no compression) so the
-//!   crate keeps its small dependency set. Entry timestamps are
-//!   fixed, so the same selection packs to the same bytes.
-
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -51,7 +34,6 @@ fn crc32(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-/// Collect and validate the explicitly selected files.
 pub fn collect(
     files: &[PathBuf],
     max_files: usize,
@@ -120,7 +102,6 @@ fn index_markdown(entries: &[PackEntry], created_at: &str) -> String {
     out
 }
 
-/// Serialize entries as a stored (uncompressed) ZIP archive.
 pub fn zip_bytes(entries: &[PackEntry]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
@@ -129,24 +110,22 @@ pub fn zip_bytes(entries: &[PackEntry]) -> Vec<u8> {
         let crc = crc32(&e.data);
         let size = e.data.len() as u32;
         let name = e.name.as_bytes();
-        // Local file header. Fixed DOS date/time: 1980-01-01.
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
-        out.extend_from_slice(&0u16.to_le_bytes()); // stored
-        out.extend_from_slice(&0u16.to_le_bytes()); // time
-        out.extend_from_slice(&0x0021u16.to_le_bytes()); // date
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x0021u16.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name);
         out.extend_from_slice(&e.data);
-        // Central directory entry.
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&0x0800u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
@@ -155,11 +134,11 @@ pub fn zip_bytes(entries: &[PackEntry]) -> Vec<u8> {
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes()); // extra
-        central.extend_from_slice(&0u16.to_le_bytes()); // comment
-        central.extend_from_slice(&0u16.to_le_bytes()); // disk
-        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name);
     }
@@ -167,17 +146,16 @@ pub fn zip_bytes(entries: &[PackEntry]) -> Vec<u8> {
     let central_size = central.len() as u32;
     out.extend_from_slice(&central);
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk
-    out.extend_from_slice(&0u16.to_le_bytes()); // central disk
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
     out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
     out.extend_from_slice(&central_size.to_le_bytes());
     out.extend_from_slice(&central_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&0u16.to_le_bytes());
     out
 }
 
-/// Build the full pack (selected files + INDEX.md + SHA256SUMS).
 pub fn build_pack(entries: Vec<PackEntry>, created_at: &str) -> Vec<u8> {
     let index = index_markdown(&entries, created_at);
     let mut sums = String::new();

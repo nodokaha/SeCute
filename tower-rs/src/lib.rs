@@ -1,16 +1,3 @@
-//! SeCute control tower — Rust port pilot of tower/tower.py.
-//!
-//! Governance layer, not an attack tool: an asset registry (only
-//! owner-registered assets may be examined), engagements (written
-//! authorization: asset, window, techniques, authorizer) gating all
-//! active checks, a findings ledger fed by the harness and by
-//! built-in non-destructive black-box posture checks, and a
-//! zero-trust posture dashboard rendered as static HTML.
-//!
-//! State files (assets.json / engagements.json / findings.json /
-//! posture.json) are byte-compatible with the Python version, so the
-//! two implementations can share one store directory.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -26,9 +13,6 @@ pub mod roe;
 pub mod waf;
 
 pub const USER_AGENT: &str = "SeCute-tower (authorized posture check)";
-
-// ---------------------------------------------------------------- time
-// Minimal UTC date/time helpers (std has no calendar support).
 
 pub struct DateTime {
     pub year: i64,
@@ -85,7 +69,6 @@ pub fn now() -> DateTime {
     from_epoch(t.as_secs() as i64, t.subsec_micros())
 }
 
-/// Python: datetime.now(timezone.utc).isoformat()
 pub fn now_iso() -> String {
     let n = now();
     format!(
@@ -94,8 +77,6 @@ pub fn now_iso() -> String {
     )
 }
 
-/// Python: date.today().isoformat() — the Python version uses the
-/// local date; this port uses UTC (noted divergence for the pilot).
 pub fn today_iso() -> String {
     let n = now();
     format!("{:04}-{:02}-{:02}", n.year, n.month, n.day)
@@ -107,8 +88,6 @@ pub fn epoch_seconds(dt: &DateTime) -> i64 {
         + dt.min as i64 * 60
         + dt.sec as i64
 }
-
-// ---------------------------------------------------------------- store
 
 pub fn load_json(path: &Path) -> std::io::Result<Value> {
     if !path.exists() {
@@ -143,8 +122,6 @@ pub fn save_json(path: &Path, data: &Value) -> std::io::Result<()> {
 fn store(base: &Path, name: &str) -> PathBuf {
     base.join(name)
 }
-
-// ---------------------------------------------------------------- assets
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Asset {
@@ -209,8 +186,6 @@ pub fn cmd_asset_list(base: &Path) -> i32 {
     0
 }
 
-// ---------------------------------------------------------------- engagements
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Engagement {
     pub id: String,
@@ -259,9 +234,6 @@ pub fn cmd_engage_add(
     0
 }
 
-/// The authorization gate. Returns the engagement covering
-/// (asset, technique, date) or None. Active work must not proceed
-/// without one — this is what makes the activity an audit.
 pub fn active_engagement(
     base: &Path,
     asset_id: &str,
@@ -302,18 +274,12 @@ pub fn require_engagement(base: &Path, asset_id: &str, technique: &str) -> Optio
         );
         return None;
     }
-    // Opt-in finer contract: when a canonical RoE exists, active
-    // work must also be inside its scope and time windows. The
-    // refusal (with resume time) is recorded in gate-events.json,
-    // so a stopped run is never silently counted as success.
     if let Err(reason) = roe::gate_for_execution(base, asset_id, technique) {
         eprintln!("refused: {reason}");
         return None;
     }
     eng
 }
-
-// ---------------------------------------------------------------- findings
 
 pub fn finding_id(asset: &str, source: &str, check: &str, title: &str) -> String {
     let raw = format!("{asset}|{source}|{check}|{title}");
@@ -376,15 +342,6 @@ pub fn add_findings(base: &Path, new_findings: &[Finding]) -> usize {
     let _ = save_json(&path, &Value::Array(ledger));
     added
 }
-
-// ---------------------------------------------------------------- challenge sessions
-// Black-box work (CTF challenges, authorized manual testing) is
-// recorded as sessions, not findings: a finding is something a
-// scanner detected, a session is work performed under an
-// engagement. Starting a session passes the same engagement gate
-// as run/check-web. The finish vocabulary is deliberate — `solved`
-// may only be claimed with verifiable evidence (e.g. the captured
-// flag); anything less stays `partial` or `blocked`.
 
 pub const SESSION_FINISH_STATES: [&str; 4] = ["solved", "partial", "blocked", "abandoned"];
 
@@ -496,19 +453,13 @@ pub fn cmd_session_list(base: &Path) -> i32 {
     0
 }
 
-// ---------------------------------------------------------------- minimal URL + HTTP
-// The Python version uses urllib (which follows redirects) and the
-// stdlib ssl module. This port uses raw TCP for http:// and the
-// openssl CLI for TLS, mirroring the project's traffic_audit.py
-// precedent (stdlib + openssl CLI only).
-
 #[derive(Debug, Clone)]
 pub struct Url {
     pub scheme: String,
-    pub authority: String, // netloc as written (host[:port])
+    pub authority: String,
     pub host: String,
     pub port: Option<u16>,
-    pub path: String, // may be empty
+    pub path: String,
     pub query: String,
 }
 
@@ -577,7 +528,6 @@ fn resolve_redirect(base: &Url, location: &str) -> Url {
         u.query = query;
         return u;
     }
-    // relative to the current directory of the path
     let dir = match base.path.rfind('/') {
         Some(i) => &base.path[..=i],
         None => "/",
@@ -626,7 +576,6 @@ fn parse_http_response(raw: &[u8]) -> Option<HttpResponse> {
         }
     }
     let mut body = raw[split + 4..].to_vec();
-    // de-chunk when needed
     let chunked = headers
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
@@ -687,10 +636,6 @@ fn http_exchange(url: &Url) -> Option<HttpResponse> {
             .take()?
             .write_all(request.as_bytes())
             .ok()?;
-        // Read concurrently and enforce the same 15 s budget the
-        // plain-TCP branch (and Python's urllib timeout) uses: a
-        // bare s_client would otherwise wait on a peer that never
-        // closes, with no way back.
         let mut stdout_pipe = child.stdout.take()?;
         let reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -729,8 +674,6 @@ fn http_exchange(url: &Url) -> Option<HttpResponse> {
     parse_http_response(&raw)
 }
 
-/// Mirrors tower.http_get: follows redirects like urllib, returns
-/// (status, headers, body) or status None on any transport failure.
 pub fn http_get(url: &str) -> (Option<u16>, Vec<(String, String)>, Vec<u8>) {
     let mut current = parse_url(url);
     for _ in 0..=10 {
@@ -750,13 +693,7 @@ pub fn http_get(url: &str) -> (Option<u16>, Vec<(String, String)>, Vec<u8>) {
     (None, Vec::new(), Vec::new())
 }
 
-// ---------------------------------------------------------------- TLS probe
-
-/// Returns Ok(notAfter string) when the TLS handshake and certificate
-/// verification succeed, Err(message) otherwise.
 fn tls_probe(host: &str, port: u16) -> Result<String, String> {
-    // 10 s budget, matching Python's ssl probe timeout: a stalled
-    // handshake must not hang the check forever.
     let mut child = Command::new("openssl")
         .args([
             "s_client",
@@ -845,7 +782,6 @@ fn tls_probe(host: &str, port: u16) -> Result<String, String> {
         .ok_or_else(|| "could not read certificate expiry".to_string())
 }
 
-/// Parse openssl's "%b %d %H:%M:%S %Y %Z" date, e.g. "Dec  3 12:00:00 2026 GMT".
 fn parse_cert_date(s: &str) -> Option<DateTime> {
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() != 5 {
@@ -877,17 +813,10 @@ fn parse_cert_date(s: &str) -> Option<DateTime> {
     })
 }
 
-// ---------------------------------------------------------------- web checks
-
-/// Non-destructive black-box posture checks for a URL asset.
-/// Returns (findings, posture) where posture maps check names to
-/// pass/fail for the zero-trust dashboard.
 pub fn check_web(asset: &Asset) -> (Vec<Finding>, BTreeMap<String, String>) {
     check_web_gated(asset, &|_| true)
 }
 
-/// `check_web`, asking `permitted` before each request to a URL
-/// other than the asset's own. A refused check is `skipped`.
 pub fn check_web_gated(
     asset: &Asset,
     permitted: &dyn Fn(&str) -> bool,
@@ -913,7 +842,6 @@ pub fn check_web_gated(
         };
     }
 
-    // --- TLS ------------------------------------------------------------
     if parts.scheme == "https" {
         let port = parts.port.unwrap_or(443);
         match tls_probe(&parts.host, port) {
@@ -979,7 +907,6 @@ pub fn check_web_gated(
                 ""
             );
         }
-        // plain HTTP should redirect to HTTPS
         let http_url = format!(
             "http://{}{}",
             parts.authority,
@@ -1151,11 +1078,6 @@ pub fn cmd_check_web(base: &Path, asset_id: &str) -> i32 {
     0
 }
 
-// ---------------------------------------------------------------- harness runs / import
-
-/// Render a JSON value the way Python's json.dumps does by default
-/// (", " and ": " separators, non-ASCII kept raw), so imported
-/// finding details match the Python version's text.
 pub fn python_dumps(v: &Value) -> String {
     let mut out = String::new();
     dumps_into(v, &mut out);
@@ -1287,9 +1209,6 @@ pub fn cmd_run(base: &Path, asset_id: &str, profile: &str, exe_dir: &Path) -> i3
         eprintln!("run needs a repo asset");
         return 1;
     }
-    // The harness is the Rust seccheck binary (harness-rs). Probe
-    // the in-tree build location relative to this executable,
-    // then fall back to a bare `seccheck` on PATH.
     let candidates = [
         exe_dir.join("../../../harness-rs/target/release/seccheck"),
         exe_dir.join("../../harness-rs/target/release/seccheck"),
@@ -1350,8 +1269,6 @@ pub fn cmd_run(base: &Path, asset_id: &str, profile: &str, exe_dir: &Path) -> i3
         None => 1,
     }
 }
-
-// ---------------------------------------------------------------- dashboard
 
 const SEV_ORDER: &[&str] = &["critical", "high", "medium", "low", "info", "unknown"];
 

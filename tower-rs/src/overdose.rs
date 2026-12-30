@@ -1,39 +1,3 @@
-//! Overdose mode: Kali tool bundles and an operator shell, run in
-//! disposable Docker containers under the engagement/RoE gates.
-//!
-//! Two shapes of work live here, with deliberately different
-//! authorization tags:
-//!
-//! - The automatic bundles (`overdose <asset> --level 1|2`) run a
-//!   fixed set of tools with fixed argument templates. The operator
-//!   cannot inject a command, a flag, or a second target: the only
-//!   inputs are the registered asset URL and the level. Level 1
-//!   (`od-recon`) is fingerprinting of the asset URL and its single
-//!   host:port; level 2 (`od-active`) is active web scanning of the
-//!   origin root and is refused for assets below the root, because
-//!   those tools probe paths outside the registered path. Without
-//!   `--execute` the command only prints the plan and touches
-//!   neither Docker nor the network.
-//! - The interactive shell (`overdose shell <asset>`, technique
-//!   `od-shell`) hands the operator a Kali container for manual
-//!   work. Inside it, arbitrary commands are possible and there is
-//!   no technical restriction on destinations: the container is
-//!   isolated from the host, but egress is ordinary bridge
-//!   networking. Scope compliance there is the operator's
-//!   responsibility, which is why the shell needs its own
-//!   authorization, an explicit confirmation, and a warning at
-//!   entry. Command history and transcripts are not recorded by
-//!   default, because operators may type credentials; evidence is
-//!   whatever the operator deliberately writes to `/out`.
-//!
-//! The image (`Dockerfile.overdose`, profiles `web` and `full`) is
-//! built by the operator; SeCute never pulls or builds it during a
-//! run. A missing image is an uninspected result (exit 1), never a
-//! silent success. Tools that exploit, brute-force credentials, or
-//! extract data (sqlmap, hydra, Metasploit, ...) are present in the
-//! `full` image for manual use under `od-shell`, but the automatic
-//! bundles never run them.
-
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -56,10 +20,7 @@ pub struct Options {
     pub execute: bool,
     pub image: String,
     pub out: Option<PathBuf>,
-    /// Docker executable; tests substitute a fake.
     pub docker_bin: PathBuf,
-    /// Per-tool timeout override (seconds); `None` uses each
-    /// tool's fixed budget.
     pub tool_timeout_secs: Option<u64>,
 }
 
@@ -95,8 +56,6 @@ impl Default for ShellOptions {
     }
 }
 
-// ---------------------------------------------------------------- target
-
 #[derive(Debug, Clone)]
 struct Target {
     raw: String,
@@ -124,8 +83,6 @@ fn parse_target(raw: &str) -> Result<Target, String> {
         None => (rest, ""),
     };
     if authority.contains('@') {
-        // Credentials in the registered URL would leak into plans,
-        // manifests, and container environment variables.
         return Err("overdose target must not embed credentials (userinfo)".into());
     }
     let (path, _query) = match tail.split_once('?') {
@@ -133,7 +90,6 @@ fn parse_target(raw: &str) -> Result<Target, String> {
         None => (tail.to_string(), String::new()),
     };
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        // IPv6 literal: [host] or [host]:port
         let (host, after) = rest
             .split_once(']')
             .ok_or_else(|| format!("malformed IPv6 authority in target: {raw}"))?;
@@ -187,17 +143,12 @@ fn load_target(base: &Path, asset_id: &str) -> Result<(crate::Asset, Target), (i
     Ok((asset, target))
 }
 
-// ---------------------------------------------------------------- gates
-
 struct Gate {
     engagement: String,
     technique: &'static str,
     roe_checked: bool,
 }
 
-/// Engagement first, then the canonical RoE when one exists. Both
-/// must cover the exact technique tag: a recon authorization does
-/// not cover active scanning, and neither covers the shell.
 fn pass_gate(
     base: &Path,
     asset_id: &str,
@@ -227,8 +178,6 @@ fn gate_json(gate: &Gate) -> Value {
     })
 }
 
-// ---------------------------------------------------------------- process
-
 enum RunError {
     NotFound(String),
     Io(String),
@@ -241,11 +190,6 @@ struct ProcOutput {
     stderr: Vec<u8>,
 }
 
-/// Run a host process (the Docker client) with an argument array,
-/// a scrubbed environment, and a hard timeout. Proxy variables are
-/// not inherited: the authorization covers requests to the asset,
-/// and ambient proxy state must not reroute them or leak proxy
-/// credentials into the container tooling.
 fn run_host(bin: &Path, args: &[String], timeout: Duration) -> Result<ProcOutput, RunError> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -345,11 +289,6 @@ fn uid_gid() -> (u32, u32) {
     (get("-u"), get("-g"))
 }
 
-/// The isolation flags every overdose container gets. The container
-/// can reach the network (that is the point), but it cannot reach
-/// the host: no privileged mode, no host network, no Docker
-/// socket, no host home, all capabilities dropped, read-only root
-/// filesystem, only the output directory mounted.
 fn docker_run_args(
     image: &str,
     out_dir: &Path,
@@ -411,8 +350,6 @@ fn container_env(asset_id: &str, target: &Target, technique: &str) -> Vec<(Strin
     ]
 }
 
-/// Inspect the image; never pull or build. Returns the image ID
-/// when Docker reports one.
 fn inspect_image(docker_bin: &Path, image: &str) -> Result<Option<String>, String> {
     let args: Vec<String> = vec![
         "image".into(),
@@ -459,8 +396,6 @@ fn prepare_out(out: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(out)
         .map_err(|e| format!("cannot resolve output directory {}: {e}", out.display()))
 }
-
-// ---------------------------------------------------------------- bundles
 
 #[derive(Debug, Clone)]
 struct ToolPlan {
@@ -525,8 +460,6 @@ fn bundle_plan(level: u8, target: &Target) -> Vec<ToolPlan> {
             },
             ToolPlan {
                 name: "nmap",
-                // The asset's single host:port only: no port ranges,
-                // no host discovery sweep, no NSE scripts.
                 argv: vec![
                     s("nmap"),
                     s("-Pn"),
@@ -551,11 +484,6 @@ fn bundle_plan(level: u8, target: &Target) -> Vec<ToolPlan> {
         _ => vec![
             ToolPlan {
                 name: "nikto",
-                // Tuning 123b: interesting files, misconfiguration,
-                // information disclosure, software identification.
-                // The injection / command-execution / SQL / upload /
-                // auth-bypass / DoS categories are not part of the
-                // automatic bundle.
                 argv: vec![
                     s("nikto"),
                     s("-host"),
@@ -684,11 +612,6 @@ fn print_plan(level: u8, technique: &str, target: &Target, image: &str, tools: &
     );
 }
 
-/// Check that the image actually carries nuclei templates. The
-/// Kali `nuclei` package ships the scanner, not the template tree,
-/// and a run must not download templates (that would be an
-/// unrecorded network fetch and a moving target). No templates
-/// means nuclei is `not_ready`, not a clean scan.
 fn nuclei_templates_present(
     docker_bin: &Path,
     image: &str,
@@ -716,11 +639,6 @@ fn nuclei_templates_present(
     }
 }
 
-/// `overdose <asset> --level 1|2 [--execute]`: plan by default,
-/// execute the fixed bundle only with `--execute`, under the
-/// level's engagement technique and the canonical RoE.
-/// Exit 0 = plan printed or every tool ok, 1 = some tool did not
-/// complete (or the image is missing), 2 = refused by a gate.
 pub fn cmd_overdose(base: &Path, asset_id: &str, opts: &Options) -> i32 {
     if opts.level != 1 && opts.level != 2 {
         eprintln!("--level must be 1 or 2");
@@ -884,8 +802,6 @@ pub fn cmd_overdose(base: &Path, asset_id: &str, opts: &Options) -> i32 {
                 (status, out.status, out.stdout, out.stderr)
             }
             Err(RunError::Timeout) => {
-                // Killing the Docker client does not stop the
-                // container; remove it explicitly.
                 let rm: Vec<String> = vec![s("rm"), s("-f"), name.clone()];
                 let _ = run_host(&opts.docker_bin, &rm, Duration::from_secs(30));
                 ("timeout", None, Vec::new(), Vec::new())
@@ -942,8 +858,6 @@ pub fn cmd_overdose(base: &Path, asset_id: &str, opts: &Options) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------- shell
-
 pub fn print_shell_warning(asset_id: &str, target: &str) {
     eprintln!("overdose shell: asset {asset_id} ({target})");
     eprintln!(
@@ -958,11 +872,6 @@ pub fn print_shell_warning(asset_id: &str, target: &str) {
     );
 }
 
-/// `overdose shell <asset>`: an interactive Kali container for
-/// manual work, under the dedicated `od-shell` technique.
-/// `confirm` is called (after the warning) to read the typed asset
-/// id when `--yes` was not given; a non-tty stdin without `--yes`
-/// is refused. Exit 0/1 mirrors the container's exit, 2 = refused.
 pub fn cmd_overdose_shell(
     base: &Path,
     asset_id: &str,

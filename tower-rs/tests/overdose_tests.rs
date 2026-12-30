@@ -1,9 +1,3 @@
-//! overdose: bundle/shell gating, Docker isolation arguments, and
-//! manifest recording, using a fake docker executable. No real
-//! Docker, no image, and no network: the fake logs its arguments,
-//! answers `image inspect`, creates the declared output files in
-//! the mounted directory, and otherwise runs a caller snippet.
-
 use secute_tower as tower;
 use secute_tower::overdose::{self, Options, ShellOptions};
 use secute_tower::roe::{Roe, TimeWindow};
@@ -67,9 +61,6 @@ fn write_roe(base: &Path, techniques: &[&str], blackout: bool) {
     .unwrap();
 }
 
-/// A fake docker. `behavior` is a shell snippet run for `run`
-/// invocations before the default success path; it can match on
-/// "$*" (the full argument list) to fail or sleep for one tool.
 fn fake_docker(base: &Path, behavior: &str) -> (PathBuf, PathBuf) {
     let marker = base.join("docker.log");
     let bin = base.join("fake-docker");
@@ -160,7 +151,6 @@ fn dry_run_prints_plan_without_touching_docker() {
 
 #[test]
 fn gates_refuse_without_docker() {
-    // No engagement at all.
     let base = temp_base("gate-none");
     write_store(&base, "https://example.test/", &[]);
     let (docker, marker) = fake_docker(&base, "");
@@ -170,7 +160,6 @@ fn gates_refuse_without_docker() {
     );
     assert!(!marker.exists());
 
-    // od-recon does not cover level 2.
     let base = temp_base("gate-recon-only");
     write_store(&base, "https://example.test/", &["od-recon"]);
     let (docker, marker) = fake_docker(&base, "");
@@ -180,7 +169,6 @@ fn gates_refuse_without_docker() {
     );
     assert!(!marker.exists(), "od-recon must not cover od-active");
 
-    // RoE blackout window covering now.
     let base = temp_base("gate-roe-blackout");
     write_store(&base, "https://example.test/", &["od-recon"]);
     write_roe(&base, &["od-recon"], true);
@@ -205,8 +193,6 @@ fn level2_refuses_asset_below_root() {
         2
     );
     assert!(!marker.exists());
-    // Level 1 against the same asset is fine (it stays on the URL
-    // and its single host:port).
     write_store(&base, "https://example.test/app", &["od-recon"]);
     assert_eq!(
         overdose::cmd_overdose(&base, "web1", &bundle_opts(&base, &docker, 1)),
@@ -237,12 +223,9 @@ fn level1_execution_is_isolated_and_recorded() {
     assert!(!log.contains("--privileged"), "{log}");
     assert!(!log.contains("--network host"), "{log}");
     assert!(!log.contains("docker.sock"), "{log}");
-    // nmap is pinned to the asset's single port, connect scan,
-    // no NSE, no range.
     assert!(log.contains("-Pn -sT -sV"), "{log}");
     assert!(log.contains("-p 8443"), "{log}");
     assert!(!log.contains("--script"), "{log}");
-    // Redirects are not followed by the fingerprinting tools.
     assert!(log.contains("--follow-redirect=never"), "{log}");
     assert!(log.contains("--noredirect"), "{log}");
 
@@ -257,7 +240,6 @@ fn level1_execution_is_isolated_and_recorded() {
     assert!(tools.iter().all(|t| t["status"] == json!("ok")), "{m}");
     assert!(base.join("out/nmap.xml").exists());
     assert!(base.join("out/whatweb.stdout.log").exists());
-    // Raw output only: nothing is imported into findings.
     assert!(!base.join("findings.json").exists());
 }
 
@@ -265,7 +247,6 @@ fn level1_execution_is_isolated_and_recorded() {
 fn partial_failure_and_timeout_are_recorded() {
     let base = temp_base("partial");
     write_store(&base, "https://example.test/", &["od-active"]);
-    // nikto fails, nuclei hangs past the 1s test timeout, ffuf ok.
     let behavior = r#"
 case "$*" in
   *" nikto "*) echo 'nikto blew up' >&2; exit 3 ;;
@@ -289,8 +270,6 @@ esac
     assert_eq!(status("nikto"), "failed");
     assert_eq!(status("nuclei"), "timeout");
     assert_eq!(status("ffuf"), "ok");
-    // The ffuf run still happened after the failures, with its
-    // fixed rate/thread/timeout limits and no recursion.
     let log = std::fs::read_to_string(base.join("docker.log")).unwrap();
     assert!(log.contains("-rate 20 -t 5 -timeout 5"), "{log}");
     assert!(!log.contains("-recursion"), "{log}");
@@ -321,7 +300,6 @@ fn nuclei_without_templates_is_not_ready() {
     write_store(&base, "https://example.test/", &["od-active"]);
     let (docker, _marker) = fake_docker(&base, "");
     let mut opts = bundle_opts(&base, &docker, 2);
-    // The fake docker reports no templates for this image name.
     opts.image = "secute-overdose:notemplates".into();
     assert_eq!(overdose::cmd_overdose(&base, "web1", &opts), 1);
     let m = manifest(&base);
@@ -341,7 +319,6 @@ fn nuclei_without_templates_is_not_ready() {
 
 #[test]
 fn shell_needs_od_shell_and_confirmation() {
-    // od-recon/od-active do not cover the shell.
     let base = temp_base("shell-gate");
     write_store(&base, "https://example.test/", &["od-recon", "od-active"]);
     let (docker, marker) = fake_docker(&base, "");
@@ -358,7 +335,6 @@ fn shell_needs_od_shell_and_confirmation() {
     );
     assert!(!marker.exists(), "shell must not start without od-shell");
 
-    // Authorized, but no tty and no --yes: refused.
     let base = temp_base("shell-no-tty");
     write_store(&base, "https://example.test/", &["od-shell"]);
     let (docker, marker) = fake_docker(&base, "");
@@ -375,7 +351,6 @@ fn shell_needs_od_shell_and_confirmation() {
     );
     assert!(!marker.exists());
 
-    // Authorized, tty, but the typed id does not match: refused.
     let base = temp_base("shell-bad-confirm");
     write_store(&base, "https://example.test/", &["od-shell"]);
     let (docker, marker) = fake_docker(&base, "");
@@ -427,7 +402,6 @@ fn shell_runs_isolated_and_records_session() {
     assert!(!log.contains("--privileged"), "{log}");
     assert!(!log.contains("--network host"), "{log}");
     assert!(!log.contains("docker.sock"), "{log}");
-    // No proxy state is handed to the container.
     assert!(!log.contains("HTTP_PROXY"), "{log}");
     assert!(!log.contains("http_proxy"), "{log}");
 

@@ -1,36 +1,3 @@
-//! WAF fingerprinting via an operator-installed `wafw00f`.
-//!
-//! wafw00f identifies a web application firewall by sending a
-//! normal request and then requests that look like attacks. That
-//! makes it a different kind of activity from `check-web`'s
-//! non-destructive posture checks, so it is a separate, explicit
-//! command (`check-waf`) with its own engagement technique tag,
-//! `waf-fingerprint`: a `blackbox` authorization does not cover
-//! it. When a canonical RoE exists, the asset URL, the
-//! `waf-fingerprint` technique, and the time windows are checked
-//! through `roe::gate_target` before anything is sent.
-//!
-//! The tool itself is not bundled or installed by SeCute; the
-//! operator provides the executable (PATH lookup, or
-//! `--wafw00f-bin`). Its version is therefore not pinned, and the
-//! version that actually ran is recorded when it can be read.
-//! A missing executable, a non-zero exit, unparsable output, or a
-//! timeout is an error (the check did not happen), never a
-//! "no WAF" result, and an earlier record is left untouched.
-//!
-//! Results go to `waf.json`, keyed by asset, not to
-//! `findings.json` (a detected WAF is not a vulnerability and
-//! carries no severity) and not to `posture.json` (detected /
-//! not-detected is not a pass/fail posture). "Not detected" is
-//! recorded as exactly that: it does not prove no WAF is present.
-//!
-//! The recorded `trigger_url` is the URL wafw00f reports as having
-//! triggered the detection; it can contain the attack-like probe
-//! string. It is kept unredacted, the same policy as evidence
-//! packs: the record is evidence, and silently rewriting it would
-//! make the result unverifiable. Treat `waf.json` accordingly
-//! when sharing it.
-
 use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -42,17 +9,6 @@ pub const TECHNIQUE: &str = "waf-fingerprint";
 pub const RECORD: &str = "waf.json";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
-/// Environment variables passed to the child. Everything else is
-/// dropped: credential-bearing variables must not leak into an
-/// external tool, and interpreter variables (`PYTHONPATH` and
-/// friends) must not change what code runs. Proxy variables are
-/// deliberately not inherited either: the authorization covers
-/// requests to the asset, and silently routing the probes
-/// through a proxy would change the source the target sees (and
-/// hand any proxy credentials to the child). If a proxy is ever
-/// needed, it should be an explicit option, not ambient state.
-/// `HOME` stays so a per-user install (`pip install --user`)
-/// keeps working; `PATH` stays for the executable's own helpers.
 const ENV_ALLOWLIST: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TZ"];
 
 enum RunError {
@@ -67,8 +23,6 @@ struct ToolOutput {
     stderr: Vec<u8>,
 }
 
-/// Run `bin` with an argument array (never through a shell), a
-/// scrubbed environment, and a hard timeout.
 fn run_tool(
     bin: &Path,
     args: &[&str],
@@ -97,8 +51,6 @@ fn run_tool(
         }
     })?;
 
-    // Drain both pipes on threads so a chatty child cannot block
-    // on a full pipe while we wait for it to exit.
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
     for (is_stdout, pipe) in [
         (
@@ -148,8 +100,6 @@ fn run_tool(
         }
     };
 
-    // Collect the drained output. A grandchild still holding a
-    // pipe must not hang the command, so this wait is bounded.
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let collect_deadline = Instant::now() + Duration::from_secs(2);
@@ -168,9 +118,6 @@ fn run_tool(
     })
 }
 
-/// Best-effort `wafw00f --version`, recorded so a result can be
-/// tied to the (unpinned) tool version that produced it. Failure
-/// here does not fail the check; the version is recorded as null.
 fn tool_version(bin: &Path, base: &Path) -> Option<String> {
     let out = run_tool(bin, &["--version"], base, Duration::from_secs(10)).ok()?;
     if out.status != Some(0) {
@@ -182,11 +129,9 @@ fn tool_version(bin: &Path, base: &Path) -> Option<String> {
     } else {
         text.into_owned()
     };
-    // First version-looking token (e.g. "2.4.2" in "wafw00f v2.4.2").
     for token in text.split(|c: char| c.is_whitespace() || c == '~') {
         let t = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
         let t = t.strip_prefix('v').unwrap_or(t);
-        // Keep the leading digits-and-dots run ("2.4.2" of "2.4.2-rc1").
         let t: String = t
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -211,11 +156,6 @@ struct Detection {
     trigger_url: String,
 }
 
-/// Parse wafw00f's JSON report: an array of
-/// `{url, detected, firewall, manufacturer, trigger_url}`.
-/// Banner text around the JSON (older versions print one) is
-/// tolerated by extracting the outermost array; anything else is
-/// an error, so unparsable output is never read as "not detected".
 fn parse_report(stdout: &[u8], target: &str) -> Result<Vec<Detection>, String> {
     let text = String::from_utf8_lossy(stdout);
     let start = text
@@ -235,9 +175,6 @@ fn parse_report(stdout: &[u8], target: &str) -> Result<Vec<Detection>, String> {
     if entries.is_empty() {
         return Err("wafw00f reported no result for the target".into());
     }
-    // Keep the entries for this target; wafw00f may normalize the
-    // URL (e.g. add a trailing slash), so a single entry is
-    // accepted as-is, but results for other URLs are not ours.
     let normalized = |u: &str| u.trim_end_matches('/').to_string();
     let mut mine: Vec<&Value> = entries
         .iter()
@@ -264,8 +201,6 @@ fn parse_report(stdout: &[u8], target: &str) -> Result<Vec<Detection>, String> {
             .to_string();
         let detected_flag = entry.get("detected").and_then(Value::as_bool);
         let named = !firewall.is_empty() && !firewall.eq_ignore_ascii_case("none");
-        // A named firewall with detected=false, or detected=true
-        // with no name, is contradictory output: refuse to guess.
         match (detected_flag, named) {
             (Some(true), true) | (None, true) => detections.push(Detection {
                 firewall,
@@ -292,8 +227,6 @@ fn parse_report(stdout: &[u8], target: &str) -> Result<Vec<Detection>, String> {
     Ok(detections)
 }
 
-/// Read the existing record strictly: a corrupt `waf.json` is an
-/// error before anything is sent, never silently replaced.
 fn load_record(base: &Path) -> Result<Map<String, Value>, String> {
     let path = base.join(RECORD);
     match std::fs::read_to_string(&path) {
@@ -313,11 +246,6 @@ fn load_record(base: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// `check-waf <asset>`: fingerprint the WAF in front of a url
-/// asset with wafw00f, under an engagement that explicitly covers
-/// the `waf-fingerprint` technique (and the canonical RoE, when
-/// one exists). Exit 0 = check performed (detected or not),
-/// 1 = check could not be performed, 2 = refused by a gate.
 pub fn cmd_check_waf(
     base: &Path,
     asset_id: &str,
@@ -348,9 +276,6 @@ pub fn cmd_check_waf(
         return 1;
     }
 
-    // Gate 1: engagement. The technique is its own tag on purpose:
-    // wafw00f sends attack-looking requests, so a posture/blackbox
-    // authorization must not silently cover it.
     if crate::active_engagement(base, asset_id, TECHNIQUE, None).is_none() {
         eprintln!(
             "refused: no active engagement covers asset {asset_id} / technique {TECHNIQUE} today. \
@@ -359,14 +284,11 @@ pub fn cmd_check_waf(
         );
         return 2;
     }
-    // Gate 2: canonical RoE (scope, technique, time windows),
-    // when one exists. Refusals are recorded in gate-events.json.
     if let Err(reason) = crate::roe::gate_target(base, asset_id, &asset.target, TECHNIQUE) {
         eprintln!("refused: {reason}");
         return 2;
     }
 
-    // Fail before sending anything if the record cannot be kept.
     let mut record = match load_record(base) {
         Ok(map) => map,
         Err(e) => {
@@ -378,8 +300,6 @@ pub fn cmd_check_waf(
     let bin: PathBuf = wafw00f_bin
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("wafw00f"));
-    // --noredirect is not optional: following a redirect could
-    // take the probes outside the authorized scope.
     let args = [
         "--noredirect",
         "-f",
@@ -445,8 +365,6 @@ pub fn cmd_check_waf(
         "firewalls": detections.iter().map(|d| json!({
             "firewall": d.firewall,
             "manufacturer": d.manufacturer,
-            // May contain the attack-like probe string; kept
-            // unredacted as evidence (see module docs).
             "trigger_url": d.trigger_url,
         })).collect::<Vec<_>>(),
         "tool": {
