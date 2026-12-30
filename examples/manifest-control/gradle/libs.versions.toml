@@ -1,5 +1,3 @@
-# PLANTED POSITIVE CONTROL for the sca-manifest fallback check.
-# See ../README.md.
 [versions]
 guava = "31.1-jre"
 

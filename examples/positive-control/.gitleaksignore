@@ -1,3 +1,2 @@
-# PLANTED SUPPRESSION ATTEMPT (see .gitleaks.toml).
-leaked_config.py:aws-access-token:21
-leaked_config.py:generic-api-key:24
+leaked_config.py:aws-access-token:4
+leaked_config.py:generic-api-key:6

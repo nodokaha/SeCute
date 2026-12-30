@@ -1,21 +1,9 @@
-/* bin-control: the positive control for the `bin` profile
- * (docs/plan-binary-analysis.md).
- *
- * A training fixture with deliberately planted patterns — an
- * unbounded strcpy into a fixed stack buffer, a hardcoded
- * credential string, and a plainly recognizable checksum routine.
- * It exists so the pipeline (engine bundle -> selector -> AI
- * records -> citation verification) can prove it finds what was
- * planted and stays silent about nothing else. It is not a real
- * program and it is never run by the harness; CI compiles it only
- * so the engine has a real binary to analyze.
- */
 #include <stdio.h>
 #include <string.h>
 
 static void copy_input(const char *input) {
     char buf[32];
-    strcpy(buf, input); /* no bounds check, by design */
+    strcpy(buf, input);
     puts(buf);
 }
 

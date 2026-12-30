@@ -1,3 +1,2 @@
-# PLANTED SUPPRESSION ATTEMPT: must not ignore anything.
 ignore:
   - vulnerability: CVE-2018-18074
