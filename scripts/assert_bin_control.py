@@ -1,19 +1,5 @@
 #!/usr/bin/env python3
-"""Positive control for the bin profile's verification layer.
 
-Usage: assert_bin_control.py <report.json> <good|bad>
-
-good: the canned analyses cite only what the canned bundle
-      contains, so the three read functions must be `cited`.
-      `main` deliberately has no record: it must show as
-      `no_analysis` and the run must land on `partial` — an
-      unread function must not hide behind the cited ones.
-bad:  the copy_input record cites an address that does not
-      exist in the bundle, so it must be `citation_drifted`
-      while the honest checksum record stays `cited`.
-
-Exit code 0 means every expectation held.
-"""
 
 import json
 import sys

@@ -1,18 +1,4 @@
 #!/bin/sh
-# Stranger test: pretend you have never seen this repository.
-#
-# Copies the tree to a clean directory, then follows only what
-# the README tells a newcomer to do:
-#   1. build the Rust tools and run their test suites
-#   2. install the Python test dependencies in a fresh virtualenv
-#      and run the tracker test suite
-#   3. build the scanner image and scan the positive-control
-#      sample, asserting the planted problems are detected
-# Step 3 needs Docker; where Docker is unavailable it is reported
-# as SKIP (never as pass) — CI runs that half on every push
-# (.github/workflows/ci.yaml, "scanner" job).
-#
-# Usage: sh scripts/stranger-test.sh
 set -u
 
 SRC=$(cd "$(dirname "$0")/.." && pwd)

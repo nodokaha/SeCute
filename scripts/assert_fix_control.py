@@ -1,22 +1,6 @@
 #!/usr/bin/env python3
-"""Assert that a `seccheck fix` run over examples/fix-control
-actually fixed what the sample plants.
 
-The fix control is the positive control for the fix flow: the
-sample pins jinja2 2.10 (known vulnerabilities with fixed
-versions) next to a clean companion (six). The fix run must plan
-a bump for jinja2, apply it to a copy, and — crucially — only
-report it "fixed" after its own re-scan verification. If the
-flow ever starts claiming fixes it did not verify, or stops
-being able to fix the planted pin, this script fails.
 
-Usage: assert_fix_control.py <path-to-fix-report.json> <path-to-patch.diff>
-
-The exact target version is deliberately NOT asserted: it comes
-from the scanner DB's fix data and moves as new vulnerabilities
-are published. What is asserted is the shape of an honest fix:
-planned from the report, applied to the copy, verified gone.
-"""
 import json
 import sys
 

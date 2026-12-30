@@ -1,22 +1,3 @@
-"""Docker integration tests for the harness sandbox.
-
-Marked `docker`: they need a Docker daemon and the scanner image,
-so they skip cleanly where Docker is unavailable. Run them on a
-machine with Docker before relying on the harness:
-
-    python -m pytest -m docker
-
-They assert the isolation properties the harness promises: with
---network none the container cannot reach the network, and the
-target mount is read-only even for a process inside the sandbox.
-
-Every negative assertion here is paired with a positive control: a
-plain run with the same flags must succeed and produce its marker
-output first. Without that control, a container that never started
-(docker rejecting the run) would satisfy "returncode != 0" and the
-isolation tests would pass vacuously — which is exactly what hid a
-broken production invocation from CI until 2026-12-02.
-"""
 import os
 import shutil
 import subprocess
@@ -46,7 +27,6 @@ def _run(image, *args, **kw):
 
 
 def _positive_control(image):
-    """The sandbox must actually run a trivial command."""
     proc = _run(image, "bash", "-c", "echo secute-control-ok")
     assert proc.returncode == 0, (
         f"positive control failed; the sandbox cannot run at all: "
@@ -76,8 +56,6 @@ def test_network_is_cut(scanner_image):
     proc = _run(scanner_image, "bash", "-c",
                 "curl -sS --max-time 5 https://example.com >/dev/null")
     assert proc.returncode != 0
-    # The failure must be the network being unreachable, not the
-    # container failing to start.
     assert "Error response from daemon" not in proc.stderr
 
 
@@ -98,10 +76,6 @@ def test_target_mount_is_read_only(scanner_image, tmp_path):
 
 
 def test_run_container_produces_tool_outputs(scanner_image, tmp_path):
-    """End to end through the production invocation: the seccheck
-    binary's own container run must leave per-tool exit records in
-    the output directory. If docker rejects the production flag
-    set, this fails even though every unit test passes."""
     binary = os.path.join(ROOT, "harness-rs", "target", "release",
                           "seccheck")
     if not os.path.exists(binary):

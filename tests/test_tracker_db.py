@@ -1,5 +1,3 @@
-"""Tracker DB tests: per-source storage, merged view, validation,
-migration of pre-existing databases."""
 import sqlite3
 
 import pytest
@@ -28,8 +26,6 @@ def test_sources_are_kept_separately_and_merged(conn):
     assert {s["source"] for s in sources} == {"kev", "osv"}
     vuln = conn.execute(
         "SELECT * FROM vulns WHERE cve_id='CVE-2026-1111'").fetchone()
-    # KEV wins display priority; known-exploited severity always wins;
-    # the merged record lists both sources instead of overwriting.
     assert vuln["title"] == "KEV title"
     assert vuln["severity"] == "known-exploited"
     assert set(vuln["source"].split(",")) == {"kev", "osv"}
@@ -37,7 +33,7 @@ def test_sources_are_kept_separately_and_merged(conn):
 
 def test_reingest_updates_in_place_without_duplicating(conn):
     _upsert_pair(conn)
-    _upsert_pair(conn)  # same data again, as a re-ingest would send
+    _upsert_pair(conn)
     assert len(db.list_vuln_sources(conn, "CVE-2026-1111")) == 2
     count = conn.execute("SELECT COUNT(*) c FROM vulns").fetchone()["c"]
     assert count == 1
@@ -97,8 +93,6 @@ def test_item_records_match_method_and_reason(conn):
 
 
 def test_init_db_migrates_a_legacy_database(tmp_path):
-    """A database created before vuln_sources / match columns existed
-    gains them on init, with its rows intact."""
     path = str(tmp_path / "legacy.db")
     raw = sqlite3.connect(path)
     raw.executescript(

@@ -1,6 +1,3 @@
-"""Tracker ingest tests: real feed shapes, range matching, per-source
-independence. HTTP is replaced by fixtures in the sources' own
-formats (CISA KEV JSON feed, OSV.dev query responses)."""
 import urllib.error
 
 import pytest
@@ -51,8 +48,6 @@ OSV_VULN_NO_RANGES = {
 
 @pytest.fixture()
 def feeds(monkeypatch):
-    """Replace ingest.fetch_json with fixture feeds; state toggles
-    failures and the OSV response set."""
     state = {"kev_fails": False,
              "osv_vulns": [OSV_VULN_RANGED, OSV_VULN_NO_RANGES]}
 
@@ -108,9 +103,6 @@ def test_kev_feed_format_and_keyword_match(db_path, feeds, assets):
 def test_osv_range_matching_in_out_and_unknown(db_path, feeds, assets):
     results = {r["source"]: r for r in ingest.run(db_path, "osv")}
     assert results["osv"]["status"] == "ok"
-    # The 1.5.0 asset matches both vulns. The 2.5.0 asset is out of
-    # range for the ranged one (skipped, counted, not itemized) but
-    # still matches the range-less one by package alone.
     assert results["osv"]["imported"] == 3
     assert results["osv"]["skipped_out_of_range"] == 1
     items = _items_by_asset(db_path)
@@ -152,7 +144,7 @@ def test_reingest_is_idempotent(db_path, feeds, assets):
     assert len(_items_by_asset(db_path)) == first
     conn = db.connect(db_path)
     count = conn.execute("SELECT COUNT(*) c FROM vulns").fetchone()["c"]
-    assert count == 2  # CVE-2026-1111 and CVE-2026-2222
+    assert count == 2
     conn.close()
 
 

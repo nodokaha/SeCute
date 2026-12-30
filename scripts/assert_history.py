@@ -1,16 +1,6 @@
 #!/usr/bin/env python3
-"""Assert that the scanner job's executions were recorded in the
-project-local history store (.secute/events.sqlite).
 
-Recording is best-effort by design — a store failure warns but
-never fails the scan — so a green scan alone does not prove the
-history was written. This assertion closes that gap: after the
-job's run / fix / triage executions, the store must contain a
-session for each of them, tool actions must be searchable across
-sessions, and doctor must report a healthy, gitignored store.
 
-Usage: assert_history.py <seccheck-binary> [min-sessions]
-"""
 import subprocess
 import sys
 

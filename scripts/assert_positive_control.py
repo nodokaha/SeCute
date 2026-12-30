@@ -1,27 +1,6 @@
 #!/usr/bin/env python3
-"""Assert that a harness run over examples/positive-control
-actually detected what the sample plants.
 
-This is the positive control that keeps the whole toolkit honest:
-if a scanner upgrade, a rule change or a normalization bug ever
-turns a real detection into a silent zero, this script fails.
 
-Usage: assert_positive_control.py <path-to-report.json>
-
-The sample also ships suppression configuration (.gitleaks.toml,
-.gitleaksignore, osv-scanner.toml, .syft.yaml, .grype.yaml,
-.semgrepignore, trivy.yaml, .trivyignore, zizmor.yml, plus inline
-gitleaks:allow / nosemgrep comments) that tries to hide the
-planted findings. The harness must ignore all of it, so these
-assertions double as the check that a target cannot hide its own
-findings.
-
-Expectations are strict exactly where the detections were verified
-with the pinned real tools (gitleaks, osv-scanner, opengrep,
-trivy-config). For syft/grype the assertion is liveness (the check
-ran and produced a verdict), because their counts depend on the
-target's package metadata.
-"""
 import json
 import sys
 
@@ -54,10 +33,6 @@ def main(path):
                   f"{name} ran to a verdict "
                   f"(got {tools[name]['status']})")
 
-    # The positive control declares no Cargo/Gradle manifests, so
-    # the manifest fallback must say not_applicable (not error),
-    # and coverage must show the requirements.txt ecosystem as
-    # actually scanned.
     m = tools.get("sca-manifest", {"status": "?"})
     check(m["status"] == "not_applicable",
           f"sca-manifest is not_applicable on a manifest-free "
@@ -103,6 +78,6 @@ def main(path):
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        print(__doc__)
+        print("usage: assert_positive_control.py <path-to-report.json>")
         sys.exit(2)
     sys.exit(main(sys.argv[1]))

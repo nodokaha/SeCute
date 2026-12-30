@@ -1,5 +1,3 @@
-"""Tracker API tests: the optional write token, value validation
-surfacing as 422, and reads staying open."""
 import pytest
 from fastapi.testclient import TestClient
 

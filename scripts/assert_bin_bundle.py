@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""Positive control for the bin profile's engine layer.
 
-Usage: assert_bin_bundle.py <bundle.json>
-
-The bundle here is the one Ghidra headless generated from the
-compiled bin-control fixture (CI builds the rev image and runs
-it). The planted patterns must be visible to the deterministic
-engine: the four functions by name, the strcpy import on
-copy_input, and the hardcoded credential string. If the engine
-cannot see what was planted, nothing downstream means anything.
-
-Exit code 0 means every expectation held.
-"""
 
 import json
 import sys

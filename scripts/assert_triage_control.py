@@ -1,16 +1,6 @@
 #!/usr/bin/env python3
-"""Assert that a `seccheck triage` run over examples/triage-control
-splits the planted packages the way the sample intends.
 
-The sample pins two vulnerable packages: jinja2 (imported by
-app.py) and pyyaml (pinned but never imported). Every jinja2
-finding must be used_directly with evidence in app.py; every
-pyyaml finding must be no_direct_use_found — deprioritized,
-never deleted, never claimed safe. Both packages must actually
-appear, so an empty triage cannot pass silently.
 
-Usage: assert_triage_control.py <triage-report.json>
-"""
 import json
 import sys
 

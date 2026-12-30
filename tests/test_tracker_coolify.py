@@ -1,6 +1,3 @@
-"""Tracker Coolify ingest tests: the Coolify API shapes (resource
-list + per-resource findings with pagination) with HTTP replaced by
-fixtures. Configuration comes from the environment only."""
 import json
 import re
 import urllib.error
@@ -87,14 +84,8 @@ _RESOURCE_URL = re.compile(
 
 
 class FakeCoolify:
-    """Stand-in for ingest.fetch_json speaking the Coolify shapes.
-
-    pages maps (segment, uuid, page) to a response payload; any URL
-    outside the two documented endpoints fails the test.
-    """
-
     def __init__(self):
-        self.requests = []  # (url, headers)
+        self.requests = []
         self.resources = [RESOURCE_APP, RESOURCE_SVC]
         self.pages = {}
         self.list_error = None
@@ -148,7 +139,6 @@ def _page(findings, page, per_page, total):
 def test_findings_are_normalized_and_stored(db_path, coolify):
     coolify.pages[("applications", "app-uuid-1", 1)] = _page(
         [FINDING_KEV, FINDING_PLAIN], page=1, per_page=100, total=2)
-    # The same CVE shows up again in a second resource's image.
     coolify.pages[("services", "svc-uuid-1", 1)] = _page(
         [dict(FINDING_KEV, owner_uuid="svc-uuid-1",
               image_ref="registry.example.test/db:2.0")],
@@ -157,11 +147,10 @@ def test_findings_are_normalized_and_stored(db_path, coolify):
     results = {r["source"]: r for r in ingest.run(db_path, "coolify")}
     result = results["coolify"]
     assert result["status"] == "ok"
-    assert result["imported"] == 2  # unique vulnerability ids
+    assert result["imported"] == 2
     assert result["findings"] == 3
     assert result["resources"] == 2
 
-    # Every request carried the bearer token from the environment.
     assert coolify.requests
     for _, headers in coolify.requests:
         assert headers == {"Authorization": "Bearer test-token"}
@@ -170,8 +159,6 @@ def test_findings_are_normalized_and_stored(db_path, coolify):
     sources = db.list_vuln_sources(conn, "CVE-2026-3333")
     assert [s["source"] for s in sources] == ["coolify"]
     record = sources[0]
-    # The finding's kev flag maps to the tracker's known-exploited
-    # severity, like the KEV source's records.
     assert record["severity"] == "known-exploited"
     assert record["title"] == "Prototype pollution in lodash"
     assert record["url"] == "https://example.test/advisory/CVE-2026-3333"
@@ -230,7 +217,6 @@ def test_missing_config_is_a_classified_failure(db_path, monkeypatch):
     assert runs[0]["error"].startswith("config:")
     conn.close()
 
-    # Base URL present but token missing is also a config failure.
     monkeypatch.setenv("COOLIFY_BASE_URL", BASE)
     results = {r["source"]: r for r in ingest.run(db_path, "coolify")}
     assert results["coolify"]["error"] == \
@@ -248,7 +234,6 @@ def test_api_errors_are_classified(db_path, coolify):
     assert runs[0]["error"] == "http 401"
     conn.close()
 
-    # A failure on a per-resource fetch is classified the same way.
     coolify.list_error = None
     coolify.resource_error = urllib.error.HTTPError(
         LIST_URL, 500, "Internal Server Error", {}, None)

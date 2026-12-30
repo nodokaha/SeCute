@@ -1,20 +1,6 @@
 #!/usr/bin/env python3
-"""Assert that a `seccheck fix --proposals` run over
-examples/code-fix-control actually resolved what the sample
-plants — with a canned proposal, no LLM involved.
 
-The sample's vuln.php draws two findings from SeCute's own
-supplemental XSS rule (the fragment assignment and the echo).
-The canned proposal wraps the tainted value in htmlspecialchars,
-which the rule models as a sanitizer. Both actions must end
-pattern_resolved: applied by the fix flow and verified gone by
-its sast re-scan, with nothing new appearing. pattern_resolved
-claims the pattern is gone, not that the code is semantically
-correct — that distinction is the design's, and this script only
-asserts the machine-checkable half.
 
-Usage: assert_code_fix_control.py <fix-report.json> <patch.diff>
-"""
 import json
 import sys
 
