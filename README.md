@@ -164,9 +164,9 @@ python -m pytest -m docker  # ハーネスの隔離を実コンテナで確認�
 
 Docker 統合テストは Docker のない環境では自動でスキップされます。
 
-CI（GitHub Actions）は push のたびに、テスト一式に加えてスキャナイメージの実ビルドと陽性対照サンプルへの `full` スキャン＋検出アサート（`scripts/assert_positive_control.py`）を実行します。初見の利用者として README だけを頼りに一周する手順は `scripts/stranger-test.sh` にあり、実施記録は `docs/stranger-test.md` にあります。
+CI（GitHub Actions）は push のたびに、テスト一式に加えてスキャナイメージの実ビルドと陽性対照サンプルへの `full` スキャン＋検出アサート（`scripts/assert_positive_control.py`）を実行します。README だけを頼りに一周する手順は `scripts/stranger-test.sh` にあります。
 
-具体的な使い方の例（脆弱な練習アプリ DVWA を題材に、スキャン実行からレポートの読み方、修正の確認まで）は `docs/usage-examples.md` に、その実測記録は `docs/field-test-2026-12-02.md` にあります。
+具体的な使い方の例（脆弱な練習アプリ DVWA を題材に、スキャン実行からレポートの読み方、修正の確認まで）は `docs/usage-examples.md` にあります。
 
 ## 構成
 
@@ -184,16 +184,15 @@ CI（GitHub Actions）は push のたびに、テスト一式に加えてスキ�
 | `docs/` | 設計の要点（[design.md](docs/design.md)） |
 | `skills/secute/` | 運用手順をまとめたエージェント向け SKILL |
 
-## 現在の状態と今後の予定
+## 各コンポーネントの範囲
 
-- Harness：`repo` / `sbom` / `sast` / `iac` / `ci` / `bin` プロファイル、チェック別ステータス、検査証跡まで実装済み（`bin` は Ghidra の決定的な解析＋引用検証つき AI 読みで、対象バイナリは実行しない）
-- Traffic audit：単体ツールとして実装済み（Harness 本体への統合は今後）
-- Tracker：取り込み・照合・ダッシュボードまで実装済み（任意コンポーネントとして分離）
-- Newsroom：収集→LLM 起草→承認→静的サイト生成まで実装済み（投稿は承認済みキューの先を別途接続する設計。`newsroom/README.md` 参照）
-- Control tower：資産台帳・実施許可・ブラックボックスポスチャ検査・所見集約ダッシュボードまで実装済み（`tower-rs/README.md` 参照）。WAF 指紋判定（`check-waf`、運用者が入れた wafw00f を明示許可 `waf-fingerprint` のもとで呼ぶ）と、Kali 道具束＋対話シェルのオーバードーズモード（`overdose`、専用許可 `od-recon` / `od-active` / `od-shell`、運用者がビルドした Docker イメージで実行）も実装済み（`docs/plan-waf-fingerprint.md`、`docs/plan-overdose.md` 参照）
-- Harness / Traffic audit / Newsroom / Control tower は Rust 実装（旧 Python 実装と出力互換を検証して置き換え済み）。Tracker のみ Python のまま
-- 実行履歴：seccheck の全実行を `.secute/events.sqlite` に記録し横断検索できる（Phase 1。AI セッションの取り込みは今後）
-- 今後の予定：Tracker の分離整理
+- Harness：`repo` / `sbom` / `sast` / `iac` / `ci` / `bin` プロファイル、チェック別ステータス、検査証跡（`bin` は Ghidra の決定的な解析＋引用検証つき AI 読みで、対象バイナリは実行しない）
+- Traffic audit：単体ツールとして使う（Harness 本体とは別に実行する）
+- Tracker：取り込み・照合・ダッシュボード（任意コンポーネント）
+- Newsroom：収集→LLM 起草→承認→静的サイト生成（投稿先は承認済みキューの先に接続する。`newsroom/README.md` 参照）
+- Control tower：資産台帳・実施許可・ブラックボックスポスチャ検査・所見集約ダッシュボード（`tower-rs/README.md` 参照）。WAF 指紋判定（`check-waf`、運用者が入れた wafw00f を明示許可 `waf-fingerprint` のもとで呼ぶ）と、Kali 道具束＋対話シェルのオーバードーズモード（`overdose`、専用許可 `od-recon` / `od-active` / `od-shell`、運用者がビルドした Docker イメージで実行）を含む
+- Harness / Traffic audit / Newsroom / Control tower は Rust 実装。Tracker は Python 実装
+- 実行履歴：seccheck の実行を `.secute/events.sqlite` に記録し横断検索できる
 
 ## ライセンス
 
