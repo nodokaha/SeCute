@@ -1,1 +1,0 @@
-"""SeCute tracker application package."""

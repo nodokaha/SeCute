@@ -1,19 +1,3 @@
-"""SQLite storage for the SeCute tracker.
-
-Tables:
-  assets       - inventory of products in scope (name + version + keywords)
-  vulns        - merged vulnerability view shown by the API/dashboard
-  vuln_sources - one record per (vuln, source): what each source actually
-                 said, kept separately so re-ingesting one source never
-                 overwrites another source's data; `vulns` is rebuilt
-                 from these rows
-  items        - one tracked entry per (vuln, asset) pair; carries the
-                 fields the reports are generated from (overview / scope
-                 / response / status) plus how the match was decided
-                 (match_method / match_reason)
-  ingest_runs  - one row per source per ingest run, so a failed source
-                 is visible instead of silently missing
-"""
 import sqlite3
 
 SCHEMA = """
@@ -80,8 +64,6 @@ CREATE TABLE IF NOT EXISTS ingest_runs (
 CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
 """
 
-# Columns added after the first release; init_db applies them to
-# existing databases so upgrades need no manual migration.
 ITEM_ADDED_COLUMNS = {
     "match_method": "TEXT NOT NULL DEFAULT ''",
     "match_reason": "TEXT NOT NULL DEFAULT ''",
@@ -95,8 +77,6 @@ ITEM_MUTABLE_FIELDS = {
     "triage", "status", "due_date", "responded_at",
 }
 
-# When several sources describe the same vulnerability, earlier sources
-# in this list win for display fields in the merged view.
 SOURCE_PRIORITY = ["kev", "osv", "coolify"]
 
 
@@ -121,12 +101,6 @@ def init_db(db_path):
 
 
 def _merge_source_rows(rows):
-    """Merge per-source records of one vulnerability into one view row.
-
-    Display fields come from the highest-priority source that has a
-    non-empty value, except severity: a "known-exploited" flag from any
-    source always wins, because it changes the urgency.
-    """
     def by_priority(field):
         for row in rows:
             if row[field]:
@@ -152,11 +126,6 @@ def _merge_source_rows(rows):
 
 def upsert_vuln(conn, cve_id, source, title="", summary="", severity="",
                 published_at=None, url="", raw="{}"):
-    """Store one source's record, then rebuild the merged view.
-
-    The per-source record is the unit of storage: another source's
-    record for the same vulnerability is left untouched.
-    """
     conn.execute(
         """
         INSERT INTO vuln_sources (cve_id, source, title, summary, severity,

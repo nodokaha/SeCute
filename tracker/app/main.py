@@ -1,17 +1,3 @@
-"""SeCute tracker web app (FastAPI).
-
-Personal-use tool. Defense in depth, in the order it is expected to
-be set up:
-
-  1. The compose file binds the port to localhost only. Put a reverse
-     proxy with access control (SSO / VPN / Cloudflare Access) in
-     front before exposing it any wider.
-  2. If SECUTE_API_TOKEN is set, every mutating endpoint (asset
-     registration, ingest, item updates) requires that token in the
-     X-API-Token header. Reads stay open for the dashboard.
-
-Never expose the app to the public net without layer 1.
-"""
 import hmac
 import html
 import os
@@ -30,7 +16,6 @@ app = FastAPI(title="SeCute Tracker")
 
 
 def require_token(x_api_token: str = Header(default="")):
-    """Fail closed when the write API token is missing or does not match."""
     if not API_TOKEN:
         raise HTTPException(503, "SECUTE_API_TOKEN is not configured")
     if not hmac.compare_digest(x_api_token, API_TOKEN):

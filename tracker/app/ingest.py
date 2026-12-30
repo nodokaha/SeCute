@@ -1,24 +1,3 @@
-"""Ingest vulnerability data and match it against the asset inventory.
-
-Sources:
-  - CISA KEV (known exploited vulnerabilities catalog, JSON feed)
-  - OSV.dev API (per-asset query by package + version)
-  - Coolify API (image scan findings per application / service /
-    database; configured with COOLIFY_BASE_URL / COOLIFY_API_TOKEN)
-
-JPCERT/CC alerts have no stable machine-readable feed used here yet;
-add a fetcher alongside these when wiring them up.
-
-Each source is ingested independently: one source failing never blocks
-the other, and every run is recorded in ingest_runs with its outcome
-(ok / error, with the failure kind) so a missing source is visible
-instead of looking like "nothing new".
-
-Matching records how it decided (match_method / match_reason on the
-item). Automatic matches create items in the `unconfirmed` status; a
-human confirms them by moving the status on. Never present stale data
-as new: every record keeps its fetched_at timestamp.
-"""
 import argparse
 import json
 import os
@@ -45,11 +24,10 @@ def fetch_json(url, payload=None, headers=None):
 
 
 class ConfigError(Exception):
-    """A source is missing required configuration (environment)."""
+    pass
 
 
 def classify_error(exc):
-    """Bucket a fetch/parse failure so runs can be told apart."""
     if isinstance(exc, ConfigError):
         return f"config: {exc}"
     if isinstance(exc, urllib.error.HTTPError):
@@ -66,15 +44,12 @@ def classify_error(exc):
     return f"{type(exc).__name__}: {exc}"
 
 
-# --- matching ---------------------------------------------------------
-
 def _asset_keywords(asset):
     words = [w.strip().lower() for w in asset["keywords"].split(",") if w.strip()]
     return words or [asset["name"].lower()]
 
 
 def _keyword_match(asset, text):
-    """Return the keyword that matched, or None."""
     text = text.lower()
     for w in _asset_keywords(asset):
         if w in text:
@@ -86,13 +61,6 @@ _TOKEN_RE = re.compile(r"\d+|[a-zA-Z]+")
 
 
 def _version_key(version):
-    """Split a version into comparable tokens.
-
-    Pragmatic ordering for common version shapes (semver-like, distro
-    suffixes): numeric runs compare as numbers and sort before text
-    runs at the same position. This is an approximation, not a full
-    PEP 440 / RPM version comparison.
-    """
     key = []
     for tok in _TOKEN_RE.findall(str(version)):
         if tok.isdigit():
@@ -113,15 +81,6 @@ def compare_versions(a, b):
 
 
 def osv_range_match(vuln, asset):
-    """Judge an OSV record against an asset using its affected ranges.
-
-    Returns (verdict, reason) where verdict is:
-      "in"      - the asset's version falls in an affected range
-      "out"     - ranges exist for this package and the version is
-                  outside all of them
-      "unknown" - no usable range data for this package, so only the
-                  package identity itself supports the match
-    """
     version = asset["version"]
     ranges = []
     for affected in vuln.get("affected", []):
@@ -167,10 +126,7 @@ def osv_range_match(vuln, asset):
                    f"OSV lists for this package")
 
 
-# --- sources ----------------------------------------------------------
-
 def ingest_kev(conn):
-    """Import KEV entries that match at least one asset's keywords."""
     assets = db.list_assets(conn)
     if not assets:
         return {"source": "kev", "status": "ok", "imported": 0,
@@ -217,12 +173,6 @@ def ingest_kev(conn):
 
 
 def ingest_osv(conn):
-    """Query OSV.dev for each asset that has an ecosystem + package name.
-
-    When the asset has a version and OSV publishes affected ranges for
-    the package, the version is checked against the ranges: outside
-    every range means no item (and the skip is counted in the result).
-    """
     assets = [a for a in db.list_assets(conn)
               if a["ecosystem"] and a["package_name"]]
     imported = 0
@@ -285,11 +235,7 @@ def ingest_osv(conn):
     return result
 
 
-# --- Coolify ----------------------------------------------------------
-
 COOLIFY_LIST_PATH = "/api/v1/vulnerabilities"
-# Findings for one resource live under its pluralized type:
-# /api/v1/{applications|databases|services}/{uuid}/vulnerabilities
 COOLIFY_RESOURCE_PATH = "/api/v1/{segment}/{uuid}/vulnerabilities"
 COOLIFY_RESOURCE_SEGMENTS = {
     "application": "applications",
@@ -300,11 +246,6 @@ COOLIFY_PER_PAGE = 100
 
 
 def _coolify_config():
-    """Read the Coolify connection settings from the environment.
-
-    Nothing is hardcoded: without both variables the source cannot
-    run, and the caller records that as a config failure.
-    """
     base = os.environ.get("COOLIFY_BASE_URL", "").rstrip("/")
     token = os.environ.get("COOLIFY_API_TOKEN", "")
     if not base:
@@ -315,7 +256,6 @@ def _coolify_config():
 
 
 def _coolify_findings(base, headers, resource):
-    """Fetch all findings for one resource, following pagination."""
     rtype = resource.get("type", "")
     segment = COOLIFY_RESOURCE_SEGMENTS.get(rtype, f"{rtype}s")
     url = base + COOLIFY_RESOURCE_PATH.format(
@@ -335,7 +275,6 @@ def _coolify_findings(base, headers, resource):
 
 
 def _coolify_occurrence_text(resource, finding):
-    """One human-readable line describing where a finding was seen."""
     parts = []
     if finding.get("package"):
         text = finding["package"]
@@ -361,17 +300,6 @@ def _coolify_occurrence_text(resource, finding):
 
 
 def ingest_coolify(conn):
-    """Import image scan findings from a Coolify instance.
-
-    The list endpoint returns every application / service / database
-    of the team with its stored scan status; findings are then
-    fetched per resource. The same vulnerability can appear in
-    several resources and images, so occurrences are grouped by
-    vulnerability id and stored as one per-source record whose
-    summary and raw payload keep every occurrence's resource and
-    image context. Findings are not matched against tracker assets:
-    only vulnerability records are stored.
-    """
     base, headers = _coolify_config()
     payload = fetch_json(base + COOLIFY_LIST_PATH, headers=headers)
     resources = payload.get("resources", [])
@@ -449,11 +377,6 @@ SOURCES = {"coolify": ingest_coolify, "kev": ingest_kev, "osv": ingest_osv}
 
 
 def run(db_path, source="all"):
-    """Ingest each requested source independently and record the runs.
-
-    A source that raises is recorded as an error run and reported in
-    the results; it never prevents the remaining sources from running.
-    """
     db.init_db(db_path)
     conn = db.connect(db_path)
     try:
@@ -462,7 +385,7 @@ def run(db_path, source="all"):
         for name in wanted:
             try:
                 result = SOURCES[name](conn)
-            except Exception as exc:  # one source must not block others
+            except Exception as exc:
                 conn.rollback()
                 result = {"source": name, "status": "error",
                           "imported": 0, "error": classify_error(exc)}
