@@ -1,9 +1,3 @@
-//! Parity-check helper (not part of the CLI):
-//!   normalize_check script <profile>            -> print build_scan_script
-//!   normalize_check normalize <dir> <profile>   -> run normalize on a
-//!     directory of fabricated/raw tool outputs and write report.json
-//!     there, exactly like seccheck.normalize(..., provenance=None).
-
 use secute_harness as h;
 use std::path::Path;
 

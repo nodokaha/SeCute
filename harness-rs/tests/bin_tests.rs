@@ -1,9 +1,3 @@
-//! Bin profile (docs/plan-binary-analysis.md): bundle contract,
-//! selector, analysis intake, citation verification, and the
-//! run_bin report. Everything runs on fabricated bundles and a
-//! fabricated ELF header — no container, no LLM (except one stub
-//! HTTP server for the reader), and the target is never executed.
-
 use secute_harness as h;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -20,16 +14,14 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Minimal x86-64 ELF header: enough for the harness's own gate
-/// (magic, 64-bit class, machine 0x3e). Not a runnable program.
 fn fake_elf(dir: &std::path::Path) -> PathBuf {
     let mut hdr = vec![0u8; 64];
     hdr[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-    hdr[4] = 2; // 64-bit
-    hdr[5] = 1; // little-endian
-    hdr[6] = 1; // version
-    hdr[16] = 2; // ET_EXEC
-    hdr[18] = 0x3e; // x86-64
+    hdr[4] = 2;
+    hdr[5] = 1;
+    hdr[6] = 1;
+    hdr[16] = 2;
+    hdr[18] = 0x3e;
     let path = dir.join("target.bin");
     std::fs::write(&path, &hdr).unwrap();
     path
@@ -177,7 +169,6 @@ fn bundle_contract() {
     assert_eq!(b.functions.len(), 4);
     assert_eq!(b.functions[0].name, "copy_input");
     assert_eq!(b.entry, Some(0x4011a8));
-    // Wrong kind, missing functions, bad address: all rejected.
     assert!(h::parse_bundle("{\"kind\": \"other\", \"functions\": []}").is_err());
     assert!(h::parse_bundle("{\"kind\": \"secute-analysis-bundle\"}").is_err());
     assert!(h::parse_bundle(
@@ -195,7 +186,6 @@ fn selector_ranks_danger_first_and_caps() {
         .iter()
         .map(|&i| h::format_address(b.functions[i].address))
         .collect();
-    // strcpy (10) > main entry (5) > password string (3) > checksum (0)
     assert_eq!(
         order,
         vec!["0x401126", "0x4011a8", "0x40117e", "0x401153"]
@@ -211,7 +201,6 @@ fn analysis_contract() {
     let rec = h::validate_analysis(&doc["analyses"][0]).unwrap();
     assert_eq!(rec.address, 0x401126);
     assert_eq!(rec.claims.len(), 1);
-    // Bad kind, missing summary, bad evidence type: all invalid.
     let bad_kind = json!({"address": "0x401126", "summary": "x",
         "claims": [{"kind": "fact", "text": "t", "evidence": []}]});
     assert!(h::validate_analysis(&bad_kind).is_err());
@@ -233,7 +222,6 @@ fn good_analyses_are_cited_and_run_is_partial() {
     assert_eq!(function_status(&report, "0x401126"), "cited");
     assert_eq!(function_status(&report, "0x40117e"), "cited");
     assert_eq!(function_status(&report, "0x401153"), "cited");
-    // main was queued but nobody read it: the run must not look complete.
     assert_eq!(function_status(&report, "0x4011a8"), "no_analysis");
     assert_eq!(report["status"].as_str().unwrap(), "partial");
     assert_eq!(
@@ -259,7 +247,6 @@ fn wrong_citation_is_drifted() {
         Some(doc.to_string()),
     );
     assert_eq!(function_status(&report, "0x401126"), "citation_drifted");
-    // The other functions are unaffected.
     assert_eq!(function_status(&report, "0x401153"), "cited");
 }
 
@@ -437,9 +424,6 @@ fn rev_run_args_are_isolated() {
     assert!(args.last().map(String::as_str) == Some(h::REV_IMAGE));
 }
 
-/// Serve one canned chat completion over HTTP and return the
-/// base URL. The canned content is a valid record for the single
-/// function of the LLM test bundle.
 fn stub_llm() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -450,7 +434,6 @@ fn stub_llm() -> String {
             .unwrap();
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
-        // Read headers, then the Content-Length body.
         let mut content_length = 0usize;
         loop {
             let n = stream.read(&mut chunk).unwrap_or(0);

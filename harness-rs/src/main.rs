@@ -1,6 +1,3 @@
-//! CLI for the SeCute harness: the `run` subcommand, parsed with
-//! clap. Messages and the report flow match the original CLI.
-
 use clap::{Parser, Subcommand};
 use secute_harness as h;
 use std::path::{Path, PathBuf};
@@ -14,93 +11,58 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Scan a target directory and write a normalized report.json
+    #[command(about = "Scan a target directory and write a normalized report.json")]
     Run {
-        /// Target directory to scan (a single binary file with
-        /// --profile bin)
-        #[arg(long)]
+        #[arg(long, help = "Target directory to scan (a single binary file with --profile bin)")]
         target: String,
-        /// Scan profile
-        #[arg(long, default_value = "repo")]
+        #[arg(long, default_value = "repo", help = "Scan profile")]
         profile: String,
-        /// Output base directory (a timestamped subdirectory is created)
-        #[arg(long, default_value = "results")]
+        #[arg(long, default_value = "results", help = "Output base directory (a timestamped subdirectory is created)")]
         out: String,
-        /// Container network for the scan
-        #[arg(long, value_parser = ["none", "bridge"], default_value = "none")]
+        #[arg(long, value_parser = ["none", "bridge"], default_value = "none", help = "Container network for the scan")]
         network: String,
-        /// Container timeout in seconds
-        #[arg(long, default_value_t = 900)]
+        #[arg(long, default_value_t = 900, help = "Container timeout in seconds")]
         timeout: u64,
-        /// bin profile: pre-generated analysis bundle JSON; skips
-        /// the rev engine entirely
-        #[arg(long)]
+        #[arg(long, help = "bin profile: pre-generated analysis bundle JSON; skips the rev engine entirely")]
         bundle: Option<PathBuf>,
-        /// bin profile: directory holding analyses.json (canned AI
-        /// records) to verify instead of calling an LLM
-        #[arg(long)]
+        #[arg(long, help = "bin profile: directory holding analyses.json (canned AI records) to verify instead of calling an LLM")]
         analyses: Option<PathBuf>,
-        /// bin profile: selector queue limit
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, help = "bin profile: selector queue limit")]
         queue_limit: usize,
-        /// Do not record this execution in .secute/events.sqlite
-        #[arg(long)]
+        #[arg(long, help = "Do not record this execution in .secute/events.sqlite")]
         no_history: bool,
     },
-    /// Apply fixes from a previous report to a copy of the target.
-    /// Default mode: dependency version bumps (Phase 1). With
-    /// --proposals: code fixes from supplied unified diffs,
-    /// verified by a sast re-scan (docs/plan-code-fix.md). The
-    /// original target is never modified; the outputs are the
-    /// patched copy, a unified patch, and fix-report.json.
+    #[command(about = "Apply fixes from a previous report to a copy of the target. Default mode: dependency version bumps (Phase 1). With --proposals: code fixes from supplied unified diffs, verified by a sast re-scan (docs/plan-code-fix.md). The original target is never modified; the outputs are the patched copy, a unified patch, and fix-report.json.")]
     Fix {
-        /// Target directory (a copy is patched, never the original)
-        #[arg(long)]
+        #[arg(long, help = "Target directory (a copy is patched, never the original)")]
         target: String,
-        /// report.json from a previous seccheck run
-        #[arg(long)]
+        #[arg(long, help = "report.json from a previous seccheck run")]
         report: PathBuf,
-        /// Output base directory (a timestamped subdirectory is created)
-        #[arg(long, default_value = "fix-results")]
+        #[arg(long, default_value = "fix-results", help = "Output base directory (a timestamped subdirectory is created)")]
         out: String,
-        /// Code-fix mode: directory holding proposals.json + diffs
-        #[arg(long)]
+        #[arg(long, help = "Code-fix mode: directory holding proposals.json + diffs")]
         proposals: Option<PathBuf>,
-        /// Do not record this execution in .secute/events.sqlite
-        #[arg(long)]
+        #[arg(long, help = "Do not record this execution in .secute/events.sqlite")]
         no_history: bool,
     },
-    /// Triage a report's SCA findings by reachability
-    /// (docs/plan-triage.md): a deterministic usage search over
-    /// first-party code first, then — with --llm and SECUTE_LLM_*
-    /// configured — an LLM reachability judge with an adversarial
-    /// rebuttal pass. Writes triage-report.json; the source
-    /// report is never modified and no finding is deleted.
+    #[command(about = "Triage a report's SCA findings by reachability (docs/plan-triage.md): a deterministic usage search over first-party code first, then — with --llm and SECUTE_LLM_* configured — an LLM reachability judge with an adversarial rebuttal pass. Writes triage-report.json; the source report is never modified and no finding is deleted.")]
     Triage {
-        /// Target directory the report was scanned from
-        #[arg(long)]
+        #[arg(long, help = "Target directory the report was scanned from")]
         target: String,
-        /// report.json from a previous seccheck run
-        #[arg(long)]
+        #[arg(long, help = "report.json from a previous seccheck run")]
         report: PathBuf,
-        /// Output base directory (a timestamped subdirectory is created)
-        #[arg(long, default_value = "triage-results")]
+        #[arg(long, default_value = "triage-results", help = "Output base directory (a timestamped subdirectory is created)")]
         out: String,
-        /// Run the LLM reachability stage for directly used packages
-        #[arg(long)]
+        #[arg(long, help = "Run the LLM reachability stage for directly used packages")]
         llm: bool,
-        /// Maximum number of findings the LLM stage judges
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, help = "Maximum number of findings the LLM stage judges")]
         llm_limit: usize,
-        /// Do not record this execution in .secute/events.sqlite
-        #[arg(long)]
+        #[arg(long, help = "Do not record this execution in .secute/events.sqlite")]
         no_history: bool,
     },
-    /// Inspect the project-local execution history
-    /// (.secute/events.sqlite, docs/plan-agent-telemetry.md)
+    #[command(about = "Inspect the project-local execution history (.secute/events.sqlite, docs/plan-agent-telemetry.md)")]
     History {
-        /// Project directory holding .secute/
-        #[arg(long, default_value = ".")]
+        #[arg(long, default_value = ".", help = "Project directory holding .secute/")]
         project: String,
         #[command(subcommand)]
         cmd: HistoryCmd,
@@ -109,82 +71,68 @@ enum Command {
 
 #[derive(Subcommand)]
 enum HistoryCmd {
-    /// Create .secute/events.sqlite and gitignore it
+    #[command(about = "Create .secute/events.sqlite and gitignore it")]
     Init,
-    /// List recorded executions, newest first
+    #[command(about = "List recorded executions, newest first")]
     Sessions {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Show one session's events in order (id prefix accepted)
+    #[command(about = "Show one session's events in order (id prefix accepted)")]
     Timeline {
         session: String,
     },
-    /// Search tool actions across sessions, newest first
+    #[command(about = "Search tool actions across sessions, newest first")]
     Actions {
-        /// Substring matched against tool, status and detail
-        #[arg(long)]
+        #[arg(long, help = "Substring matched against tool, status and detail")]
         search: Option<String>,
-        /// Exact status filter (passed / findings / error / ...)
-        #[arg(long)]
+        #[arg(long, help = "Exact status filter (passed / findings / error / ...)")]
         status: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Check store integrity, permissions and gitignore state
+    #[command(about = "Check store integrity, permissions and gitignore state")]
     Doctor,
-    /// Record one agent event from stdin (JSON). Generic format:
-    /// {session_id, agent?, kind, tool?, status?, detail?, prompt?}.
-    /// Prompt bodies are stored as length+hash and secret-looking
-    /// values are redacted, unless --record-raw is given.
+    #[command(about = "Record one agent event from stdin (JSON). Generic format: {session_id, agent?, kind, tool?, status?, detail?, prompt?}. Prompt bodies are stored as length+hash and secret-looking values are redacted, unless --record-raw is given.")]
     Ingest {
-        /// Payload format: generic or codex (hook payload)
-        #[arg(long, default_value = "generic")]
+        #[arg(long, default_value = "generic", help = "Payload format: generic or codex (hook payload)")]
         format: String,
-        /// Store prompt bodies and tool text unredacted (opt-in)
-        #[arg(long)]
+        #[arg(long, help = "Store prompt bodies and tool text unredacted (opt-in)")]
         record_raw: bool,
     },
-    /// Generate agent hook configuration feeding `history ingest`
+    #[command(about = "Generate agent hook configuration feeding `history ingest`")]
     Hooks {
-        /// Agent to configure (codex)
+        #[arg(help = "Agent to configure (codex)")]
         agent: String,
     },
-    /// Freeze a review scope: the set of sessions evidence is
-    /// based on, with a manifest hash. Later sessions stay out.
+    #[command(about = "Freeze a review scope: the set of sessions evidence is based on, with a manifest hash. Later sessions stay out.")]
     Scope {
         #[command(subcommand)]
         cmd: ScopeCmd,
     },
-    /// Aggregate report: per-tool error rates, recurring
-    /// coverage gaps, repeated failures, and repeated agent
-    /// tool calls (deterministic-tool candidates)
+    #[command(about = "Aggregate report: per-tool error rates, recurring coverage gaps, repeated failures, and repeated agent tool calls (deterministic-tool candidates)")]
     Report {
-        /// Limit the report to a frozen scope
-        #[arg(long)]
+        #[arg(long, help = "Limit the report to a frozen scope")]
         scope: Option<String>,
     },
-    /// Delete recorded sessions by id prefix or start date
+    #[command(about = "Delete recorded sessions by id prefix or start date")]
     Purge {
-        /// Delete sessions started before this ISO date/datetime
-        #[arg(long)]
+        #[arg(long, help = "Delete sessions started before this ISO date/datetime")]
         before: Option<String>,
-        /// Delete one session (id prefix accepted)
-        #[arg(long)]
+        #[arg(long, help = "Delete one session (id prefix accepted)")]
         session: Option<String>,
     },
 }
 
 #[derive(Subcommand)]
 enum ScopeCmd {
-    /// Freeze sessions as a named scope (default: all recorded)
+    #[command(about = "Freeze sessions as a named scope (default: all recorded)")]
     Create {
         name: String,
-        /// Session id prefixes to include (repeatable)
-        #[arg(long)]
+        #[arg(long, help = "Session id prefixes to include (repeatable)")]
         session: Vec<String>,
     },
-    /// List frozen scopes
+    #[command(about = "List frozen scopes")]
     List,
 }
 
@@ -199,8 +147,6 @@ fn abspath(p: &str) -> PathBuf {
     }
 }
 
-/// Locate the harness/ directory (Dockerfile.scanner lives there),
-/// probing the layouts the binary can sit in relative to it.
 fn harness_dir(exe_dir: &Path) -> PathBuf {
     let candidates = [
         exe_dir.join("../harness"),
@@ -215,9 +161,6 @@ fn harness_dir(exe_dir: &Path) -> PathBuf {
     candidates[2].clone()
 }
 
-
-/// Best-effort history recording: a store failure warns but
-/// never fails the scan itself.
 fn record_history(
     no_history: bool,
     command: &str,
@@ -236,8 +179,6 @@ fn record_history(
     }
 }
 
-/// Display coverage separately from findings and tool status. Missing
-/// coverage entries are deliberately not presented as inspected.
 fn print_coverage(report: &serde_json::Value) {
     let Some(coverage) = report.get("coverage").and_then(|v| v.as_object()) else {
         println!("coverage: unavailable (report has no coverage section)");
@@ -712,8 +653,6 @@ fn main() {
         std::process::exit(1);
     }
     if h::profile_tools(&profile).contains(&"sca-manifest") {
-        // Inventory the target on the host and stage the
-        // exact-pin SBOM where the container reads /out.
         h::prepare_manifest_scan(&target, &out_dir);
     }
     let started_at = h::now_iso_seconds();

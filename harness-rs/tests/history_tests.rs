@@ -1,8 +1,3 @@
-//! Phase 1 execution-history tests (docs/plan-agent-telemetry.md):
-//! recording, cross-session search, purge, and the store's
-//! safety boundaries (gitignore, permissions, symlink refusal,
-//! no finding bodies stored).
-
 use secute_harness::history;
 use serde_json::json;
 use std::path::PathBuf;
@@ -41,8 +36,6 @@ fn records_and_searches_across_sessions() {
     let report_path = project.join("report.json");
     std::fs::write(&report_path, "{}").unwrap();
 
-    // The same tool failing the same way in two runs is the
-    // motivating query: both must be findable afterwards.
     for _ in 0..2 {
         history::record_report(
             &project,
@@ -73,7 +66,6 @@ fn records_and_searches_across_sessions() {
     assert_eq!(kinds.last(), Some(&"session.ended"));
     assert!(kinds.contains(&"coverage"));
 
-    // Finding bodies are never stored: detail carries counts only.
     let gitleaks = history::actions(&project, Some("gitleaks"), None, 10).unwrap();
     assert!(gitleaks
         .iter()
@@ -134,13 +126,8 @@ fn refuses_symlinked_store() {
     assert!(!elsewhere.join("events.sqlite").exists());
 }
 
-// ----------------------------------------------------------------
-// Phase 2: agent ingest, redaction boundaries, Codex hooks.
-
 #[test]
 fn redacts_secret_looking_values() {
-    // Secret-shaped fixtures are assembled at runtime so this
-    // file itself carries no credential-looking literals.
     let pw = format!("hunter{}secret", 2);
     let sk = format!("{}-live-1234567890abcdef", "sk");
     let bearer = format!("abcdef{}ABCDEF", "0123456789");
@@ -168,7 +155,6 @@ fn redacts_secret_looking_values() {
         assert!(!out.contains(&secret), "secret leaked: {input} -> {out}");
         assert!(out.contains("[redacted sha256:"), "no marker: {out}");
     }
-    // Ordinary text, paths and our own session ids stay readable.
     let plain = "scanned examples/positive-control session 0123456789abcdef0123456789abcdef ok https://example.invalid/a?b=c";
     assert_eq!(history::redact(plain), plain);
     let key_block = "-----BEGIN PRIVATE KEY-----\nMIIBsecretmaterial\n-----END PRIVATE KEY-----";
@@ -192,7 +178,6 @@ fn generic_ingest_stores_prompt_metadata_only() {
     assert!(detail.starts_with("prompt_len="), "{detail}");
     assert!(!detail.contains("hunter2secret"));
 
-    // Opt-in raw recording is the only way the body lands.
     let event = history::normalize_generic(&payload, true).unwrap();
     history::ingest(&project, &event).unwrap();
     let rows = history::timeline(&project, "agent-session-1").unwrap();
@@ -233,7 +218,6 @@ fn codex_hook_session_is_recorded_and_searchable() {
         .join(" ");
     assert!(!all_detail.contains("hunter2secret"), "{all_detail}");
     assert!(!all_detail.contains("abc123secret"), "{all_detail}");
-    // The failed agent action is searchable next to scanner actions.
     let found = history::actions(&project, Some("Bash"), Some("error"), 10).unwrap();
     assert_eq!(found.len(), 1);
     let sessions = history::sessions(&project, 10).unwrap();
@@ -254,7 +238,6 @@ fn codex_hooks_merge_without_clobbering() {
     .unwrap();
     let binary = PathBuf::from("/opt/secute/seccheck");
     let path = history::hooks_codex(&project, &binary).unwrap();
-    // Idempotent: a second run adds nothing.
     history::hooks_codex(&project, &binary).unwrap();
     let root: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -272,9 +255,6 @@ fn codex_hooks_merge_without_clobbering() {
     }
 }
 
-// ----------------------------------------------------------------
-// Phase 3: scope freeze and aggregate report.
-
 #[test]
 fn scope_freezes_sessions_against_later_ones() {
     let project = temp_project("scope");
@@ -291,7 +271,6 @@ fn scope_freezes_sessions_against_later_ones() {
     assert_eq!(scope.sessions, 1);
     assert_eq!(scope.manifest_sha256.len(), 64);
 
-    // A later session (the reviewer's own) stays outside.
     history::record_report(
         &project, "run", Some("full"), &target,
         &report("error", "db download failed"), &report_path,
@@ -301,7 +280,6 @@ fn scope_freezes_sessions_against_later_ones() {
     assert!(scoped.contains("osv-scanner: total=1 error_rate=100%"), "{scoped}");
     let all = history::report(&project, None).unwrap().join("\n");
     assert!(all.contains("osv-scanner: total=2 error_rate=100%"), "{all}");
-    // The repeated identical failure surfaces only in the full view.
     assert!(all.contains("x2 osv-scanner [error]"), "{all}");
     assert!(scoped.contains("repeated failures"), "{scoped}");
 
@@ -358,13 +336,10 @@ fn scope_watermark_excludes_later_events_in_same_session() {
     };
     ingest("boom");
     history::scope_create(&project, "review-1", &[]).unwrap();
-    // The same (still running) session records more afterwards;
-    // the frozen scope must not absorb it.
     ingest("boom");
     let scoped = history::report(&project, Some("review-1")).unwrap().join("\n");
     assert!(scoped.contains("Bash: total=1"), "{scoped}");
     let all = history::report(&project, None).unwrap().join("\n");
     assert!(all.contains("Bash: total=2"), "{all}");
-    // A frozen scope is never redefined under the same name.
     assert!(history::scope_create(&project, "review-1", &[]).is_err());
 }

@@ -1,15 +1,3 @@
-//! SeCute harness — Rust port of harness/seccheck.py.
-//!
-//! Runs security scanners against a target inside a disposable,
-//! isolated Docker container and collects a normalized report
-//! (report.json, schema_version 2). The port keeps the Python
-//! version's report shape byte-compatible: same keys in the same
-//! order, same status vocabulary (passed / findings /
-//! not_applicable / error / timeout / invalid; overall complete /
-//! partial / failed), same provenance sections, and the same scan
-//! script text, so existing consumers (tower import, CI assertion
-//! script, docs) keep working unchanged.
-
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -127,9 +115,6 @@ pub fn tool_spec(tool: &str) -> ToolSpec {
             missing_ok_exits: &[],
             depends_on: None,
         },
-        // zizmor exits 0 when clean and 14 when it reports
-        // findings (verified against 1.33.1); anything else is an
-        // error.
         "zizmor" => ToolSpec {
             output: "zizmor.json",
             exit_file: "zizmor.exit",
@@ -149,12 +134,6 @@ pub fn tool_spec(tool: &str) -> ToolSpec {
 }
 
 pub const OK_STATUSES: &[&str] = &["passed", "findings", "not_applicable"];
-
-// ---------------------------------------------------------------- time
-// Python's seccheck stamps naive *local* times
-// (datetime.now().isoformat(timespec="seconds")). This port gets
-// the local UTC offset once from `date +%z` (the harness already
-// shells out to docker/git) and formats with the same shape.
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -219,8 +198,6 @@ pub fn now_container_stamp() -> String {
     let (y, mo, d, h, mi, s) = now_local();
     format!("{y:04}{mo:02}{d:02}{h:02}{mi:02}{s:02}")
 }
-
-// ---------------------------------------------------------------- docker
 
 pub struct ProcOut {
     pub returncode: i32,
@@ -321,8 +298,6 @@ pub fn ensure_image(harness_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The full `docker run` argument list (after "docker"), factored
-/// out so tests can pin the isolation flags.
 pub fn docker_run_args(
     target: &str,
     out_dir: &str,
@@ -348,12 +323,6 @@ pub fn docker_run_args(
         "--read-only".into(),
         "--tmpfs".into(),
         "/tmp:rw,noexec,nosuid,size=512m".into(),
-        // Isolation hardening: no capabilities at all, no privilege
-        // escalation via setuid binaries. The seccomp profile is
-        // deliberately left to the daemon default: naming it
-        // explicitly ("seccomp=default") is not portable — some
-        // Docker versions reject the run outright, which leaves a
-        // scan with no tool outputs at all (seen in CI, 2026-12-02).
         "--cap-drop".into(),
         "ALL".into(),
         "--security-opt".into(),
@@ -379,7 +348,6 @@ pub fn docker_run_args(
     ]
 }
 
-/// Returns (exit_code, combined_log, timed_out).
 pub fn run_container(
     target: &str,
     out_dir: &str,
@@ -404,26 +372,8 @@ pub fn run_container(
     }
 }
 
-// ---------------------------------------------------------------- scan script
-
 pub fn build_scan_script(profile: &str) -> String {
     let tools = profile_tools(profile);
-    // The target is untrusted, and every scanner here would
-    // otherwise honor suppression configuration shipped inside
-    // it: gitleaks reads (target)/.gitleaks.toml and
-    // .gitleaksignore and honors gitleaks:allow comments,
-    // osv-scanner reads osv-scanner.toml next to each lockfile,
-    // syft/grype/trivy read .syft.yaml / .grype.yaml /
-    // trivy.yaml + .trivyignore from the working directory
-    // (/target), opengrep honors .semgrepignore, .gitignore
-    // and nosemgrep comments, and zizmor loads zizmor.yml and
-    // honors ignore comments. A target could therefore hide
-    // its own findings. To close that, the script first writes
-    // trusted, empty configuration files under /out (outside
-    // the target) and points every scanner at them explicitly,
-    // plus each tool's flag for ignoring inline suppressions
-    // where one exists. Known residual: trivy has no switch
-    // to disable inline trivy:ignore comments in IaC files.
     let mut lines: Vec<String> = vec![
         "set -u".into(),
         "mkdir -p /out/.trusted-config".into(),
@@ -448,52 +398,24 @@ pub fn build_scan_script(profile: &str) -> String {
         );
     }
     if tools.contains(&"gitleaks") {
-        // Scan the working tree ("dir"), not git history ("detect"):
-        // detect silently succeeds with an empty report outside a
-        // git repository (and the sandbox target is a mount point).
         lines.push(
             "gitleaks dir /target --no-banner --config /out/.trusted-config/gitleaks.toml --gitleaks-ignore-path /out/.trusted-config --ignore-gitleaks-allow -f json -r /out/gitleaks.json > /out/gitleaks.log 2>&1; echo $? > /out/gitleaks.exit"
                 .into(),
         );
     }
     if tools.contains(&"osv-scanner") {
-        // osv-scanner v2: `scan source` is the explicit form.
-        // --offline uses the OSV DBs baked into the image (an
-        // ecosystem without a baked DB fails loudly, exit 127,
-        // rather than silently reporting nothing); --no-resolve
-        // keeps v1 semantics — v2's default transitive resolution
-        // needs the network and reports resolved duplicates
-        // alongside the lockfile's own packages. --recursive and
-        // --no-ignore restore v1's walk: v2 neither descends
-        // into subdirectories nor scans gitignored files by
-        // default, which silently missed lockfiles that v1
-        // found (a nested package-lock.json, a gitignored
-        // Cargo.lock).
         lines.push(
             "osv-scanner scan source --config=/out/.trusted-config/osv-scanner.toml --recursive --no-ignore --no-resolve --offline --format json --output-file /out/osv.json /target > /out/osv.log 2>&1; echo $? > /out/osv.exit"
                 .into(),
         );
     }
     if tools.contains(&"sca-manifest") {
-        // The harness prepared /out/osv-manifest-input.cdx.json
-        // (exact-pinned direct dependencies only) before the
-        // container started; it exists only when there is at
-        // least one exact pin to check. (--sbom is deprecated in
-        // osv-scanner v2 but functional in 2.7.1, and it is the
-        // only form that scans a file outside the target tree.)
         lines.push(
             "if [ -f /out/osv-manifest-input.cdx.json ]; then osv-scanner scan source --config=/out/.trusted-config/osv-scanner.toml --no-resolve --offline --format json --output-file /out/osv-manifest.json --sbom /out/osv-manifest-input.cdx.json > /out/osv-manifest.log 2>&1; echo $? > /out/osv-manifest.exit; else echo '{\"results\": []}' > /out/osv-manifest.json; echo 0 > /out/osv-manifest.exit; fi"
                 .into(),
         );
     }
     if tools.contains(&"syft") {
-        // --catalogers all: also run the catalogers syft does
-        // not enable by default, so packages embedded in
-        // artifacts that ship inside the target (jars, Go
-        // binaries, cargo-auditable Rust binaries, archives)
-        // reach the SBOM — and from there grype and the report's
-        // coverage.basis — even when the repo has no lockfile
-        // for that ecosystem.
         lines.push(
             "syft dir:/target --config /out/.trusted-config/syft.yaml --catalogers all -o cyclonedx-json=/out/sbom.cdx.json > /out/syft.log 2>&1; echo $? > /out/syft.exit"
                 .into(),
@@ -524,11 +446,6 @@ pub fn build_scan_script(profile: &str) -> String {
         ));
     }
     if tools.contains(&"zizmor") {
-        // Count the workflow files first: with none present the
-        // check is not_applicable, and zizmor itself would only
-        // error on the empty directory. --no-online-audits keeps
-        // the run fully offline (the audits that need a GitHub
-        // token stay off) under --network none.
         lines.push(
             "n=$(find /target/.github/workflows -maxdepth 1 -type f \\( -name '*.yml' -o -name '*.yaml' \\) 2>/dev/null | wc -l); echo $n > /out/zizmor-workflows.txt; if [ \"$n\" -gt 0 ]; then zizmor --format json --no-online-audits --no-config --no-ignores /target/.github/workflows > /out/zizmor.json 2> /out/zizmor.log; echo $? > /out/zizmor.exit; else echo '[]' > /out/zizmor.json; echo 0 > /out/zizmor.exit; fi"
                 .into(),
@@ -546,8 +463,6 @@ pub fn build_scan_script(profile: &str) -> String {
     }
     lines.join("; ")
 }
-
-// ---------------------------------------------------------------- findings extraction
 
 fn obj_get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v.as_object().and_then(|m| m.get(key))
@@ -572,14 +487,12 @@ fn finding(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
     m
 }
 
-/// Normalize one tool's parsed output into report findings.
 pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
     let mut findings = Vec::new();
     match tool {
         "gitleaks" => {
             if let Some(items) = raw.as_array() {
                 for f in items {
-                    // Never copy the matched secret itself into the report.
                     findings.push(finding(vec![
                         ("rule", str_field(f, "RuleID")),
                         ("description", str_field(f, "Description")),
@@ -747,8 +660,6 @@ pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                // The scan target is mounted at /target; report
-                // paths relative to it so reports stay portable.
                 if let Some(stripped) = path.strip_prefix("/target/") {
                     path = stripped.to_string();
                 }
@@ -837,7 +748,6 @@ pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
             }
         }
         "zizmor" => {
-            // zizmor's JSON is a top-level array of findings.
             if let Some(items) = raw.as_array() {
                 for f in items {
                     let det = f.get("determinations").cloned().unwrap_or(Value::Null);
@@ -858,7 +768,6 @@ pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
                     if let Some(stripped) = path.strip_prefix("/target/") {
                         path = stripped.to_string();
                     }
-                    // zizmor rows are 0-based; report lines 1-based.
                     let line = loc
                         .get("concrete")
                         .and_then(|c| c.get("location"))
@@ -889,19 +798,11 @@ pub fn extract_findings(tool: &str, raw: &Value) -> Vec<Map<String, Value>> {
     findings
 }
 
-// ---------------------------------------------------------------- evaluation
-
 pub fn read_tool_exit(out_dir: &Path, spec: &ToolSpec) -> Option<i32> {
     let text = std::fs::read_to_string(out_dir.join(spec.exit_file)).ok()?;
     text.trim().parse::<i32>().ok()
 }
 
-/// Decide one check's status from its exit code and output file.
-/// A check that failed must never look like a check that found
-/// nothing: unparseable output is "invalid", a missing output or an
-/// unexpected exit code is "error", a check cut off by the container
-/// timeout is "timeout", and only a tool that demonstrably finished
-/// gets "passed" / "findings" / "not_applicable".
 pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String, Value> {
     let spec = tool_spec(tool);
     let exit_code = read_tool_exit(out_dir, &spec);
@@ -979,8 +880,6 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
             entry.insert("artifacts".into(), Value::from(n));
         }
         if tool == "zizmor" {
-            // The scan script records how many workflow files it
-            // found; zizmor's own output has no scanned-count.
             let n = std::fs::read_to_string(out_dir.join("zizmor-workflows.txt"))
                 .ok()
                 .and_then(|t| t.trim().parse::<u64>().ok())
@@ -988,8 +887,6 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
             entry.insert("artifacts".into(), Value::from(n));
         }
         if tool == "sca-manifest" {
-            // artifacts = exact pins actually checked, per the
-            // prepared inventory.
             if let Some((_, _, pins)) = manifest_inventory_stats(out_dir) {
                 entry.insert("artifacts".into(), Value::from(pins as u64));
             }
@@ -1024,9 +921,6 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
             return entry;
         }
         if tool == "sca-manifest" {
-            // Nothing found. Whether that means "checked and
-            // clean" or "there was nothing this fallback could
-            // check" is decided by the prepared inventory.
             if let Some((manifests, _deps, pins)) = manifest_inventory_stats(out_dir) {
                 if pins == 0 {
                     let reason = if manifests == 0 {
@@ -1043,8 +937,6 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
                 }
             }
         }
-        // No findings: distinguish "scanned and clean" from "there
-        // was nothing for this check to scan" (not_applicable).
         let artifacts = entry.get("artifacts").and_then(Value::as_u64);
         let na_reason = if tool == "trivy-config" && artifacts == Some(0) {
             Some("no IaC/config files (Terraform, Dockerfile, Kubernetes, ...) found in the target")
@@ -1068,7 +960,6 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
         }
         return entry;
     }
-    // No output file at all.
     if exit_code.map(|c| spec.missing_ok_exits.contains(&c)).unwrap_or(false) {
         entry.insert("status".into(), Value::String("passed".into()));
     } else if timed_out && exit_code.is_none() {
@@ -1088,10 +979,6 @@ pub fn evaluate_tool(tool: &str, out_dir: &Path, timed_out: bool) -> Map<String,
     entry
 }
 
-// ---------------------------------------------------------------- provenance
-
-/// Hand-rolled equivalent of the Python regex
-/// \d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?  (leftmost match).
 pub fn find_version(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let digit_run = |mut i: usize| -> usize {
@@ -1137,7 +1024,6 @@ pub fn find_version(text: &str) -> Option<String> {
     None
 }
 
-/// Parse the version banners the tools printed about themselves.
 pub fn read_tool_versions(out_dir: &Path, profile: &str) -> Map<String, Value> {
     let mut versions = Map::new();
     let text = match std::fs::read_to_string(out_dir.join("versions.txt")) {
@@ -1231,7 +1117,6 @@ pub fn read_secute_rules_info(out_dir: &Path) -> Option<Value> {
     Some(Value::Object(entry))
 }
 
-/// Best-effort, read-only evidence about the target's git state.
 pub fn target_git_info(target: &str) -> Option<Value> {
     let git = |args: &[&str]| -> Option<String> {
         let out = Command::new("git")
@@ -1284,7 +1169,6 @@ pub fn scanner_image_info() -> Option<Value> {
     Some(Value::Object(entry))
 }
 
-/// SHA256 and size of each tool's raw output, for later verification.
 pub fn raw_output_hashes(out_dir: &Path, profile: &str) -> Map<String, Value> {
     let mut hashes = Map::new();
     for tool in profile_tools(profile) {
@@ -1356,19 +1240,6 @@ pub fn build_provenance(
     Value::Object(prov)
 }
 
-// ---------------------------------------------------------------- manifest inventory & coverage
-//
-// Coverage answers a question the per-tool statuses cannot: "what
-// did this run actually look at, per ecosystem?" A target whose only
-// lockfile is an npm one makes the dependency checks green for npm
-// and silent for everything else; before this section existed, that
-// silence was indistinguishable from a clean scan. The inventory is
-// a read-only walk of the target (never a build, never a lockfile
-// generation — see docs/plan-coverage-expansion.md), and coverage is
-// derived from it plus whatever the SBOM identified from artifacts.
-
-/// Ecosystems coverage is reported for, in report order. Names match
-/// OSV's ecosystem strings where OSV has one.
 pub const COVERAGE_ECOSYSTEMS: &[&str] = &[
     "crates.io", "npm", "PyPI", "Maven", "Go", "RubyGems", "Packagist",
     "NuGet", "Hex", "Pub",
@@ -1378,9 +1249,6 @@ fn lockfile_ecosystem(name: &str) -> Option<&'static str> {
     match name {
         "Cargo.lock" => Some("crates.io"),
         "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" => Some("npm"),
-        // osv-scanner parses requirements.txt directly, so for
-        // coverage purposes it counts as a machine-readable source
-        // of pinned versions, like the true lockfiles below.
         "poetry.lock" | "Pipfile.lock" | "uv.lock" | "pdm.lock" => Some("PyPI"),
         "pom.xml" | "gradle.lockfile" | "buildscript-gradle.lockfile"
         | "verification-metadata.xml" => Some("Maven"),
@@ -1412,7 +1280,6 @@ const WALK_SKIP_DIRS: &[&str] = &[
     ".git", "node_modules", "target", "vendor", "__pycache__", ".venv",
 ];
 
-/// Relative paths of every file under root (sorted, bounded).
 fn walk_files(root: &Path) -> Vec<String> {
     fn rec(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
         if depth > 8 || out.len() > 20_000 {
@@ -1453,11 +1320,6 @@ fn is_plain_version(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
 }
 
-/// Classify a Cargo version requirement. Only an explicit `=x.y.z`
-/// is an exact pin: a bare "1.2" is a caret range in Cargo
-/// semantics, and matching a range against a vulnerability DB
-/// without resolving it would invent a version the target may not
-/// use. Everything else is reported unresolved, with the reason.
 fn cargo_requirement(req: &str) -> (Option<String>, Option<String>) {
     let s = req.trim();
     if s.is_empty() {
@@ -1494,10 +1356,6 @@ fn cargo_requirement(req: &str) -> (Option<String>, Option<String>) {
     )
 }
 
-/// Classify a Gradle version string. Plain versions are Gradle's
-/// "required" versions and are treated as exact pins for this
-/// best-effort fallback; dynamic (`+`), ranged (`[1.0,2.0)`),
-/// `latest.*` and mutable `-SNAPSHOT` versions are not.
 fn gradle_version(v: &str) -> (Option<String>, Option<String>) {
     let s = v.trim();
     if s.is_empty() {
@@ -1514,9 +1372,6 @@ fn gradle_version(v: &str) -> (Option<String>, Option<String>) {
     if s.ends_with("-SNAPSHOT") {
         return (None, Some(format!("version \"{s}\" is a mutable snapshot")));
     }
-    // Gradle versions may carry qualifiers (31.1-jre, 2.0.Final):
-    // letters are fine as long as the string is a single concrete
-    // version token containing a digit.
     if s.chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         && s.chars().any(|c| c.is_ascii_digit())
@@ -1550,15 +1405,6 @@ fn dep_entry(
     Value::Object(d)
 }
 
-// --- Cargo.toml (line-based subset parser) ----------------------
-//
-// Handles the shapes dependency declarations actually take:
-// `name = "1.2"`, `name = { version = "=1.2", features = [...] }`
-// (inline tables may span lines), and `[dependencies.name]`
-// sub-tables. Workspace inheritance is resolved against the union
-// of all [workspace.dependencies] tables in the target. This is a
-// best-effort static read, not a TOML implementation.
-
 fn toml_string_value(s: &str) -> Option<String> {
     let s = s.trim();
     if let Some(rest) = s.strip_prefix('"') {
@@ -1570,8 +1416,6 @@ fn toml_string_value(s: &str) -> Option<String> {
     }
 }
 
-/// Extract `key = "value"` / `key = true` pairs from an inline table
-/// body (the text between the braces).
 fn inline_table_fields(body: &str) -> Vec<(String, String)> {
     let mut fields = Vec::new();
     for part in body.split(',') {
@@ -1598,8 +1442,7 @@ struct CargoDep {
 fn parse_cargo_manifests(
     files: &[(String, String)],
 ) -> (Vec<Value>, Vec<(String, String)>) {
-    // files: (relative path, text). First pass: workspace deps.
-    let mut workspace_reqs: Vec<(String, String)> = Vec::new(); // (name, req string)
+    let mut workspace_reqs: Vec<(String, String)> = Vec::new();
     let mut deps: Vec<Value> = Vec::new();
     let mut raw: Vec<(String, Vec<CargoDep>)> = Vec::new();
 
@@ -1607,7 +1450,7 @@ fn parse_cargo_manifests(
         let mut section = String::new();
         let mut subdep: Option<CargoDep> = None;
         let mut crate_deps: Vec<CargoDep> = Vec::new();
-        let mut pending: Option<(String, String)> = None; // (name, accumulated rhs)
+        let mut pending: Option<(String, String)> = None;
         let flush_subdep = |subdep: &mut Option<CargoDep>,
                             crate_deps: &mut Vec<CargoDep>| {
             if let Some(d) = subdep.take() {
@@ -1626,7 +1469,6 @@ fn parse_cargo_manifests(
                     .trim_end_matches(']')
                     .trim()
                     .to_string();
-                // [dependencies.foo] / [workspace.dependencies.foo]
                 let parts: Vec<&str> = section.split('.').collect();
                 let is_dep_table = |p: &[&str]| -> Option<String> {
                     if p.len() >= 2
@@ -1659,7 +1501,6 @@ fn parse_cargo_manifests(
                     && (section.ends_with("dependencies")
                         || section.ends_with("dev-dependencies")
                         || section.ends_with("build-dependencies")));
-            // Key/value lines inside a [dependencies.name] sub-table.
             if let Some(d) = subdep.as_mut() {
                 if let Some(eq) = line.find('=') {
                     let key = line[..eq].trim();
@@ -1678,7 +1519,6 @@ fn parse_cargo_manifests(
             if !in_deps {
                 continue;
             }
-            // Accumulate multi-line inline tables / arrays.
             let (name, rhs) = match pending.take() {
                 Some((n, mut acc)) => {
                     acc.push(' ');
@@ -1797,8 +1637,6 @@ fn parse_cargo_manifests(
     }
     (deps, workspace_reqs)
 }
-
-// --- Gradle version catalog (libs.versions.toml) ----------------
 
 struct CatalogEntry {
     group: String,
@@ -1949,8 +1787,6 @@ fn parse_version_catalog(text: &str) -> Vec<(String, CatalogEntry)> {
     libraries
 }
 
-// --- build.gradle / build.gradle.kts (line-based subset) --------
-
 const GRADLE_CONFIGS: &[&str] = &[
     "implementation", "api", "compileOnly", "compileOnlyApi", "runtimeOnly",
     "testImplementation", "testRuntimeOnly", "testCompileOnly",
@@ -2016,7 +1852,6 @@ fn parse_gradle_build(
         if !is_platform && !has_config {
             continue;
         }
-        // Catalog accessor: implementation(libs.foo.bar)
         if let Some(idx) = line.find("libs.") {
             let rest = &line[idx + 5..];
             let accessor: String = rest
@@ -2049,10 +1884,9 @@ fn parse_gradle_build(
             }
         }
         if line.contains("project(") || line.contains("files(") || line.contains("fileTree(") {
-            continue; // internal / local dependencies are not ecosystem packages
+            continue;
         }
         let strings = quoted_strings(line);
-        // Map notation: group: 'g', name: 'n', version: 'v'
         if line.contains("group") && line.contains("name") && strings.len() >= 2 {
             let version = if line.contains("version") && strings.len() >= 3 {
                 Some(strings[2].clone())
@@ -2139,11 +1973,6 @@ fn parse_gradle_build(
     }
 }
 
-/// Walk the target once and describe what dependency evidence it
-/// holds: lockfiles and manifests per ecosystem, plus the parsed
-/// dependency declarations of the manifest formats the fallback
-/// understands (Cargo.toml, Gradle). Pure file reading — nothing in
-/// the target is executed or resolved.
 pub fn inventory_target(target: &Path) -> Value {
     let mut lockfiles: Map<String, Value> = Map::new();
     let mut manifests: Map<String, Value> = Map::new();
@@ -2201,9 +2030,6 @@ pub fn inventory_target(target: &Path) -> Value {
     Value::Object(inv)
 }
 
-/// The inventory for a run: the copy the harness prepared into the
-/// output directory before the container ran, if there is one,
-/// otherwise a fresh walk of the target.
 pub fn load_inventory(out_dir: &Path, target: &str) -> Value {
     let prepared = out_dir.join("manifest-inventory.json");
     if let Ok(text) = std::fs::read_to_string(&prepared) {
@@ -2214,8 +2040,6 @@ pub fn load_inventory(out_dir: &Path, target: &str) -> Value {
     inventory_target(Path::new(target))
 }
 
-/// Exact-pinned dependencies from the inventory, as (ecosystem,
-/// name, version) triples.
 pub fn exact_pins(inv: &Value) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     if let Some(deps) = inv.get("deps").and_then(Value::as_array) {
@@ -2234,9 +2058,6 @@ pub fn exact_pins(inv: &Value) -> Vec<(String, String, String)> {
     out
 }
 
-/// Build the CycloneDX document the manifest fallback feeds to
-/// osv-scanner: exactly the exact-pinned direct dependencies,
-/// nothing resolved, nothing invented.
 pub fn manifest_sbom(inv: &Value) -> Value {
     let mut components = Vec::new();
     for (eco, name, version) in exact_pins(inv) {
@@ -2267,12 +2088,6 @@ pub fn manifest_sbom(inv: &Value) -> Value {
     Value::Object(doc)
 }
 
-/// Prepare the manifest fallback for a run: inventory the target
-/// and write the inventory into the output directory, where the
-/// scan container can read it from /out. The exact-pin SBOM input
-/// is written only when there is at least one exact pin to check —
-/// its absence is the scan script's signal to skip the scanner.
-/// Returns the inventory.
 pub fn prepare_manifest_scan(target: &Path, out_dir: &Path) -> Value {
     let inv = inventory_target(target);
     let _ = std::fs::write(
@@ -2289,8 +2104,6 @@ pub fn prepare_manifest_scan(target: &Path, out_dir: &Path) -> Value {
     inv
 }
 
-/// What the prepared inventory says about the manifest fallback:
-/// (manifests seen, parsed dependency declarations, exact pins).
 fn manifest_inventory_stats(out_dir: &Path) -> Option<(usize, usize, usize)> {
     let text = std::fs::read_to_string(out_dir.join("manifest-inventory.json")).ok()?;
     let inv: Value = serde_json::from_str(&text).ok()?;
@@ -2329,17 +2142,8 @@ fn purl_ecosystem(purl: &str) -> Option<&'static str> {
     }
 }
 
-/// Per-ecosystem coverage for the report. An ecosystem counts as
-/// `scanned` only when a machine-readable source of pinned versions
-/// (a lockfile, or an equivalent the dependency checks parse) was
-/// present. Manifests without lockfiles yield `partial` when some
-/// exact pins or artifact-identified packages could still be
-/// checked, and `not_covered` when nothing could. Ecosystems with
-/// no evidence in the target get no entry at all.
 pub fn build_coverage(out_dir: &Path, target: &str) -> Map<String, Value> {
     let inv = load_inventory(out_dir, target);
-    // Packages the SBOM identified from artifacts in the target
-    // (archives, binaries), per ecosystem.
     let mut artifact_counts: std::collections::HashMap<String, u64> =
         std::collections::HashMap::new();
     if let Ok(text) = std::fs::read_to_string(out_dir.join("sbom.cdx.json")) {
@@ -2477,8 +2281,6 @@ pub fn build_coverage(out_dir: &Path, target: &str) -> Map<String, Value> {
     coverage
 }
 
-// ---------------------------------------------------------------- normalize
-
 pub fn normalize(
     out_dir: &Path,
     target: &str,
@@ -2492,8 +2294,6 @@ pub fn normalize(
     for tool in profile_tools(profile) {
         tools.insert(tool.into(), Value::Object(evaluate_tool(tool, out_dir, timed_out)));
     }
-    // grype consumes syft's SBOM: if syft did not produce one, a
-    // grype failure is a knock-on effect, so say so.
     let tool_names: Vec<String> = tools.keys().cloned().collect();
     for tool in tool_names {
         let depends_on = tool_spec(&tool).depends_on;
@@ -2557,11 +2357,6 @@ pub fn normalize(
     } else {
         "failed"
     };
-    // Coverage honesty: a run whose checks all passed but which
-    // could not look at some ecosystem present in the target
-    // (manifests without a lockfile, say) must not call itself
-    // complete — the same rule traffic-audit applies to
-    // uninspected traffic.
     let coverage = build_coverage(out_dir, target);
     let coverage_gap = coverage.values().any(|e| {
         e.get("status").and_then(Value::as_str) != Some("scanned")
@@ -2614,33 +2409,12 @@ pub fn normalize(
     report
 }
 
-// ---------------------------------------------------------------------------
-// Fix mode — Phase 1: dependency version bumps.
-//
-// `seccheck fix` reads a report.json from an earlier run, plans
-// version bumps for dependency findings that carry fix versions,
-// applies them to a COPY of the target (the original is never
-// modified), emits a unified patch, and — when the scanner image
-// is available — verifies each fix by the finding's absence from
-// a re-scan of the patched copy. A fix is only called "fixed"
-// after that verification; everything else keeps an honest status
-// (still_present / applied_unverified / no_fix_available /
-// unsupported / edit_failed).
-// ---------------------------------------------------------------------------
-
 pub const FIX_REPORT_SCHEMA_VERSION: u64 = 1;
 
-/// String field of a finding, as an owned String (the fix engine
-/// works on values, not on report fragments).
 fn fix_str(f: &Value, key: &str) -> String {
     f.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-
-/// Simplified dotted-version comparison: segment by segment,
-/// numeric prefixes numerically, the rest lexically. Covers the
-/// shapes pins use in practice; it is not full PEP 440 (a
-/// pre-release suffix compares as greater, not smaller).
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let seg = |s: &str| -> (u64, String) {
@@ -2665,7 +2439,6 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     Ordering::Equal
 }
 
-/// PEP 503 normalized package name.
 fn pep503(name: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
@@ -2683,7 +2456,6 @@ fn pep503(name: &str) -> String {
     out
 }
 
-/// Map the ecosystem strings the tools use onto one vocabulary.
 fn fix_ecosystem(raw: &str) -> String {
     match raw {
         "PyPI" | "python" => "python".into(),
@@ -2752,11 +2524,6 @@ impl FixAction {
     }
 }
 
-/// Plan fixes from a normalized report: every finding that carries
-/// fix_versions becomes an action. The required version for one
-/// finding is the lowest listed fix above the installed version.
-/// Phase 1 can edit PyPI requirements.txt only; other ecosystems
-/// are planned but marked unsupported.
 pub fn plan_fixes(report: &Value) -> Vec<FixAction> {
     let mut actions = Vec::new();
     if let Some(tools) = report.get("tools").and_then(Value::as_object) {
@@ -2768,7 +2535,7 @@ pub fn plan_fixes(report: &Value) -> Vec<FixAction> {
             for f in findings {
                 let fixes = match f.get("fix_versions").and_then(Value::as_array) {
                     Some(v) => v,
-                    None => continue, // not a fixable dependency finding
+                    None => continue,
                 };
                 let from = fix_str(f, "version");
                 let eco = fix_ecosystem(&fix_str(f, "ecosystem"));
@@ -2816,8 +2583,6 @@ pub fn plan_fixes(report: &Value) -> Vec<FixAction> {
     actions
 }
 
-/// The version a package must reach: the highest requirement among
-/// its planned actions.
 pub fn fix_target_version(
     actions: &[FixAction],
     package: &str,
@@ -2840,9 +2605,6 @@ pub fn fix_target_version(
     best
 }
 
-/// Recursively copy a source tree (regular files and directories;
-/// .git and symlinks are skipped deliberately — a patch workspace
-/// holds regular source files).
 pub fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -2861,10 +2623,6 @@ pub fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Bump one exact pin in <root>/requirements.txt. Ok(detail) on
-/// success; Err(detail) when the package is not pinned there in an
-/// editable shape. Only the version token is rewritten: extras,
-/// environment markers and comments survive.
 pub fn edit_requirements_txt(
     root: &Path,
     package: &str,
@@ -2910,7 +2668,6 @@ pub fn edit_requirements_txt(
                     }
                 }
             } else {
-                // name match without an exact pin?
                 let head = trimmed
                     .split(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '=' || c == '~' || c == '!' || c == ';' || c == '[')
                     .next()
@@ -2940,9 +2697,6 @@ pub fn edit_requirements_txt(
     }
 }
 
-/// Unified patch between <work>/original and <work>/patched, with
-/// the directory prefixes rewritten to a/ and b/ so the patch
-/// applies at a target root.
 pub fn make_patch(work: &Path) -> Result<String, String> {
     let output = Command::new("git")
         .args(["diff", "--no-index", "--", "original", "patched"])
@@ -2975,9 +2729,6 @@ fn sha256_file(path: &Path) -> String {
     format!("{:x}", h.finalize())
 }
 
-/// True when the scanner image already exists locally. Fix mode
-/// deliberately does not build it: a fix run consumes a report a
-/// scan produced, and that scan already ensured the image.
 fn scanner_image_present() -> bool {
     Command::new("docker")
         .args(["image", "inspect", IMAGE])
@@ -2993,9 +2744,6 @@ pub struct FixOutcome {
     pub exit_code: i32,
 }
 
-/// Run the whole fix flow. Writes <out_dir>/original,
-/// <out_dir>/patched, patch.diff (when anything was edited),
-/// rescan/ (when verification ran) and fix-report.json.
 pub fn run_fix(
     target: &Path,
     source_report_path: &Path,
@@ -3033,7 +2781,6 @@ pub fn run_fix(
         workspace_error = Some(format!("copying the target failed: {e}"));
     }
 
-    // Apply edits, one per (package, ecosystem).
     let mut edited = 0usize;
     if workspace_error.is_none() {
         let mut pkgs: Vec<(String, String)> = Vec::new();
@@ -3075,7 +2822,6 @@ pub fn run_fix(
         }
     }
 
-    // Patch.
     let mut patch_status = "not_generated".to_string();
     if edited > 0 {
         match make_patch(out_dir) {
@@ -3091,7 +2837,6 @@ pub fn run_fix(
         }
     }
 
-    // Verification by re-scan of the patched copy.
     let mut verification = Map::new();
     let any_applied = actions.iter().any(|a| a.status == "applied");
     if !any_applied {
@@ -3145,9 +2890,6 @@ pub fn run_fix(
             timed_out,
             Some(prov),
         );
-        // Trust absence only from tools that actually ran: if a
-        // tool errored in the re-scan, its empty findings prove
-        // nothing.
         let source_tools: Vec<String> = {
             let mut v: Vec<String> = Vec::new();
             for a in actions.iter().filter(|a| a.status == "applied") {
@@ -3279,20 +3021,6 @@ pub fn run_fix(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fix mode — code fixes (design: docs/plan-code-fix.md).
-//
-// Proposals arrive as unified diffs through a file intake (an LLM
-// proposer can be attached behind the same intake later). The
-// harness is the verifier, not the author: mechanical guards
-// reject cheats, the diff is applied to the copy only, and a fix
-// is called pattern_resolved only when a sast re-scan shows the
-// finding gone and nothing new appeared. pattern_resolved does
-// NOT claim the code is semantically correct — the harness never
-// executes target code, so the human reviewer stays the
-// semantic check.
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug)]
 pub struct Proposal {
     pub rule: String,
@@ -3301,9 +3029,6 @@ pub struct Proposal {
     pub diff_text: String,
 }
 
-/// Load proposals from a directory holding proposals.json:
-/// {"proposals": [{"rule", "file", "line", "diff"}]} where diff
-/// is the name of a unified-diff file in the same directory.
 pub fn load_proposals(dir: &Path) -> Result<Vec<Proposal>, String> {
     let manifest = std::fs::read_to_string(dir.join("proposals.json"))
         .map_err(|e| format!("proposals.json unreadable: {e}"))?;
@@ -3331,7 +3056,7 @@ pub fn load_proposals(dir: &Path) -> Result<Vec<Proposal>, String> {
 
 struct DiffInfo {
     files: Vec<String>,
-    hunks: Vec<(u64, u64, usize, usize)>, // new_start, new_len, added, removed
+    hunks: Vec<(u64, u64, usize, usize)>,
     added_lines: Vec<String>,
     added_total: usize,
     removed_total: usize,
@@ -3371,7 +3096,6 @@ fn parse_diff(text: &str) -> DiffInfo {
                 info.files.push(f);
             }
         } else if line.starts_with("@@") {
-            // @@ -a,b +c,d @@
             let mut new_start = 0u64;
             let mut new_len = 1u64;
             if let Some(plus) = line.split('+').nth(1) {
@@ -3405,11 +3129,6 @@ fn parse_diff(text: &str) -> DiffInfo {
     info
 }
 
-/// The mechanical guards of docs/plan-code-fix.md. Ok(()) when the
-/// proposal may be applied; Err(reason) when it is rejected. The
-/// guards are a coarse gate, not a proof: they stop suppression
-/// cheats, deletion-only "fixes", out-of-scope edits and oversize
-/// rewrites — they cannot judge meaning.
 pub fn check_proposal_guards(
     diff_text: &str,
     finding_file: &str,
@@ -3419,7 +3138,6 @@ pub fn check_proposal_guards(
     if info.files.is_empty() || info.hunks.is_empty() {
         return Err("not a parseable unified diff".into());
     }
-    // 1. suppression cheats and comment-only changes
     for l in &info.added_lines {
         let low = l.to_lowercase();
         if low.contains("nosemgrep")
@@ -3433,7 +3151,6 @@ pub fn check_proposal_guards(
     if info.added_noncomment == 0 {
         return Err("comment-only or blank change".into());
     }
-    // 2. deletion-only hunks / net deletion bound
     for (_, _, added, _) in &info.hunks {
         if *added == 0 {
             return Err("a hunk deletes without adding".into());
@@ -3442,18 +3159,15 @@ pub fn check_proposal_guards(
     if info.removed_noncomment > info.added_noncomment + 4 {
         return Err("net deletion of code exceeds the bound".into());
     }
-    // 3. scope: exactly the flagged file
     if info.files.len() != 1 || info.files[0] != finding_file {
         return Err(format!(
             "diff touches {:?}, expected only {finding_file}",
             info.files
         ));
     }
-    // 4. size bound
     if info.added_total + info.removed_total > 60 {
         return Err("diff exceeds the 60-line bound".into());
     }
-    // 5. every hunk overlaps the finding's context window (±25)
     let lo = finding_line.saturating_sub(25);
     let hi = finding_line + 25;
     for (start, len, _, _) in &info.hunks {
@@ -3465,8 +3179,6 @@ pub fn check_proposal_guards(
     Ok(())
 }
 
-/// Plan code-fix actions from a report's opengrep findings,
-/// matched against the supplied proposals by (rule, file, line).
 pub fn plan_code_fixes(report: &Value, proposals: &[Proposal]) -> Vec<FixAction> {
     let mut actions = Vec::new();
     let findings = report
@@ -3528,10 +3240,6 @@ fn sast_counts(report: &Value) -> Vec<((String, String), u64)> {
     counts
 }
 
-/// Decide code-fix verdicts from the before/after sast finding
-/// counts. Any growth anywhere (a pair's count up, or a new pair)
-/// is a regression for the whole run: v1 applies proposals as a
-/// set, so the set answers for it.
 pub fn apply_code_verdicts(
     actions: &mut [FixAction],
     orig_report: &Value,
@@ -3546,9 +3254,6 @@ pub fn apply_code_verdicts(
             .unwrap_or(0)
     };
     let regressed = new.iter().any(|(k, c)| *c > count_of(&orig, &k.0, &k.1));
-    // Precompute how many applied actions target each (rule, file):
-    // the count must drop by at least that many for all of them to
-    // count as resolved.
     let mut applied_counts: Vec<((String, String), u64)> = Vec::new();
     for a in actions.iter().filter(|a| a.status == "applied") {
         let key = (a.vuln_id.clone(), a.file.clone());
@@ -3579,9 +3284,6 @@ pub fn apply_code_verdicts(
     }
 }
 
-/// Run the code-fix flow (proposals from a directory). Writes the
-/// same workspace layout as dependency fix mode; the fix-report
-/// carries kind="code" actions and code status vocabulary.
 pub fn run_fix_code(
     target: &Path,
     source_report_path: &Path,
@@ -3630,11 +3332,6 @@ pub fn run_fix_code(
         workspace_error = Some(format!("copying the target failed: {e}"));
     }
 
-    // Guards, then apply. One diff can answer several findings
-    // (e.g. a tainted fragment assignment and the echo of that
-    // fragment are two findings of one rule in one file): an
-    // identical diff is applied once, and every action it answers
-    // is marked applied.
     let mut edited = 0usize;
     let mut applied_diffs: Vec<String> = Vec::new();
     if workspace_error.is_none() {
@@ -3690,7 +3387,6 @@ pub fn run_fix_code(
         }
     }
 
-    // Patch (against the pristine copy).
     let mut patch_status = "not_generated".to_string();
     if edited > 0 {
         match make_patch(out_dir) {
@@ -3706,7 +3402,6 @@ pub fn run_fix_code(
         }
     }
 
-    // Verification by sast re-scan.
     let mut verification = Map::new();
     let any_applied = actions.iter().any(|a| a.status == "applied");
     if !any_applied {
@@ -3854,32 +3549,12 @@ pub fn run_fix_code(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bin profile — AI-assisted binary analysis (docs/plan-binary-analysis.md).
-//
-// A deterministic engine (Ghidra headless, version-pinned in
-// harness/Dockerfile.rev) turns the target binary into an analysis
-// bundle (functions, decompilation, strings, imports, call edges).
-// A selector ranks the functions into a finite queue. An AI reader
-// — canned analysis files, or a BYO LLM behind SECUTE_LLM_* —
-// reads only the queue and answers with structured records whose
-// claims must cite bundle elements (addresses, strings, calls).
-// The harness verifies the citations deterministically: a claim is
-// "cited" when every citation it carries exists in the bundle and
-// points where the claim says it points. That is all "cited"
-// claims — the summary's meaning may still be wrong, suspicions
-// stay suspicions, and nothing here ever executes the target.
-// ---------------------------------------------------------------------------
-
 pub const REV_IMAGE: &str = "secute-rev";
 pub const GHIDRA_PINNED_VERSION: &str = "12.1.4";
 pub const BUNDLE_KIND: &str = "secute-analysis-bundle";
 pub const BUNDLE_SCHEMA_VERSION: u64 = 1;
 pub const DEFAULT_QUEUE_LIMIT: usize = 50;
 
-/// Parse an address as written in bundles and analyses: hex with
-/// or without a 0x prefix, any case ("401126", "0x401126",
-/// "00401126" all mean the same address).
 pub fn normalize_address(raw: &str) -> Option<u64> {
     let t = raw.trim().to_ascii_lowercase();
     let hex = t.strip_prefix("0x").unwrap_or(&t);
@@ -3892,8 +3567,6 @@ pub fn normalize_address(raw: &str) -> Option<u64> {
 pub fn format_address(v: u64) -> String {
     format!("0x{v:x}")
 }
-
-// ---------------------------------------------------------------- bundle
 
 pub struct BundleCall {
     pub name: String,
@@ -3958,10 +3631,6 @@ fn bundle_string_ref(v: &Value) -> Option<BundleStringRef> {
     Some(BundleStringRef { address, value })
 }
 
-/// Parse and validate an analysis bundle (the contract between the
-/// deterministic engine and everything downstream). Err explains
-/// why the bundle does not meet the contract; a bundle that fails
-/// here is never partially trusted.
 pub fn parse_bundle(text: &str) -> Result<Bundle, String> {
     let doc: Value =
         serde_json::from_str(text).map_err(|e| format!("bundle is not JSON: {e}"))?;
@@ -4074,11 +3743,6 @@ pub fn parse_bundle(text: &str) -> Result<Bundle, String> {
     })
 }
 
-// ---------------------------------------------------------------- ELF gate
-
-/// Read the ELF header's machine field. v1 scope is ELF x86-64;
-/// anything else is rejected here so the report can say so plainly
-/// instead of feeding a foreign format to the engine.
 pub fn elf_machine(path: &Path) -> Result<u16, String> {
     use std::io::Read as _;
     let mut f = std::fs::File::open(path).map_err(|e| format!("cannot open target: {e}"))?;
@@ -4101,33 +3765,21 @@ pub fn elf_machine(path: &Path) -> Result<u16, String> {
 
 pub const ELF_MACHINE_X86_64: u16 = 0x3e;
 
-// ---------------------------------------------------------------- selector
-
-/// Imports whose presence makes a function worth an early look:
-/// classic memory-unsafe and command-execution entry points.
 pub const DANGEROUS_IMPORTS: &[&str] = &[
     "gets", "strcpy", "strcat", "stpcpy", "sprintf", "vsprintf", "scanf", "fscanf",
     "sscanf", "system", "popen", "alloca", "realpath",
 ];
 
-/// Input functions: less specific than the dangerous set, still a
-/// sign that untrusted data flows through the function.
 pub const INPUT_IMPORTS: &[&str] = &[
     "read", "recv", "recvfrom", "recvmsg", "fread", "fgets", "getline", "memcpy",
     "memmove",
 ];
 
-/// Substrings (matched case-insensitively) that make a referenced
-/// string interesting for a first pass.
 pub const SUSPICIOUS_STRING_MARKERS: &[&str] = &[
     "password", "passwd", "secret", "token", "credential", "api-key", "apikey",
     "private key", "/bin/sh", "cmd.exe", "root", "admin", "http://", "https://",
 ];
 
-/// Deterministic triage score. Dangerous imports dominate, then
-/// input functions, suspicious strings (capped), then the entry
-/// point. The score only orders the queue; it asserts nothing
-/// about the function.
 pub fn selector_score(bundle: &Bundle, f: &BundleFunction) -> u64 {
     let mut score = 0u64;
     let referenced: std::collections::HashSet<&str> = f
@@ -4163,9 +3815,6 @@ pub fn selector_score(bundle: &Bundle, f: &BundleFunction) -> u64 {
     score
 }
 
-/// Indices into bundle.functions forming the queue: highest score
-/// first, address order breaking ties, capped at `limit`. Fully
-/// deterministic for a given bundle.
 pub fn select_queue(bundle: &Bundle, limit: usize) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..bundle.functions.len()).collect();
     idx.sort_by(|&a, &b| {
@@ -4177,8 +3826,6 @@ pub fn select_queue(bundle: &Bundle, limit: usize) -> Vec<usize> {
     idx.truncate(limit);
     idx
 }
-
-// ---------------------------------------------------------------- analyses
 
 pub struct AnalysisEvidence {
     pub kind: String,
@@ -4199,11 +3846,6 @@ pub struct AnalysisRecord {
     pub claims: Vec<AnalysisClaim>,
 }
 
-/// Load the raw records of an analyses directory (analyses.json:
-/// {"analyses": [ ... ]}; a bare top-level array is also accepted).
-/// Records stay raw Values here: schema validation is per record,
-/// so one malformed record marks its own function
-/// analysis_invalid instead of sinking the whole intake.
 pub fn load_analyses(dir: &Path) -> Result<Vec<Value>, String> {
     let text = std::fs::read_to_string(dir.join("analyses.json"))
         .map_err(|e| format!("analyses.json unreadable: {e}"))?;
@@ -4218,9 +3860,6 @@ pub fn load_analyses(dir: &Path) -> Result<Vec<Value>, String> {
         .ok_or_else(|| "analyses.json has no analyses array".to_string())
 }
 
-/// Validate one raw record against the analysis contract
-/// (docs/plan-binary-analysis.md). Ok carries the typed record;
-/// Err is the reason the record is analysis_invalid.
 pub fn validate_analysis(v: &Value) -> Result<AnalysisRecord, String> {
     let address_raw = v
         .get("address")
@@ -4304,10 +3943,6 @@ pub fn validate_analysis(v: &Value) -> Result<AnalysisRecord, String> {
     })
 }
 
-// ---------------------------------------------------------------- citation check
-
-/// Every address the bundle knows about: function entry points,
-/// string locations, import locations.
 pub fn bundle_address_set(bundle: &Bundle) -> std::collections::HashSet<u64> {
     let mut set = std::collections::HashSet::new();
     for f in &bundle.functions {
@@ -4331,13 +3966,6 @@ pub fn bundle_address_set(bundle: &Bundle) -> std::collections::HashSet<u64> {
     set
 }
 
-/// Does one citation point at a real bundle element, in the place
-/// the claim needs it?
-/// - address: the address exists somewhere in the bundle.
-/// - string: the value is a string *this function* references
-///   (citing a string some other function uses does not count).
-/// - call: the value names a call target or import of this
-///   function, or is the address of one of its call targets.
 pub fn verify_evidence(
     bundle: &Bundle,
     addresses: &std::collections::HashSet<u64>,
@@ -4370,20 +3998,9 @@ pub struct FunctionVerdict {
     pub status: String,
     pub detail: String,
     pub record: Option<AnalysisRecord>,
-    /// Per-claim citation outcome, aligned with record.claims.
     pub claim_verified: Vec<bool>,
 }
 
-/// Judge one queued function. `record` is the raw analysis record
-/// for the function's address (None when the AI source produced
-/// none), or an Err describing why the source failed for this
-/// function (an LLM read error, recorded — not hidden — as
-/// analysis_invalid). `source_configured` is false when no AI
-/// source exists at all: every function is then not_configured.
-///
-/// Precedence: schema first (analysis_invalid), then missing
-/// citations (uncited), then citation mismatches
-/// (citation_drifted), then full agreement (cited).
 pub fn judge_function(
     bundle: &Bundle,
     addresses: &std::collections::HashSet<u64>,
@@ -4443,15 +4060,6 @@ pub fn judge_function(
     }
 }
 
-// ---------------------------------------------------------------- LLM reader
-
-/// BYO LLM settings, shared with the code-fix design
-/// (docs/plan-code-fix.md): any OpenAI-compatible endpoint,
-/// including a local one. All three variables must be set for the
-/// reader to count as configured; the API key may be empty for
-/// endpoints that do not need one, but the variable must exist —
-/// an absent key variable means "not configured", never a silent
-/// unauthenticated call.
 pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
@@ -4555,9 +4163,6 @@ fn llm_http_post(url: &str, body: &str, api_key: Option<&str>) -> Result<Vec<u8>
     request += "\r\n";
     request += body;
     let raw = if parts.scheme == "https" {
-        // No TLS stack in this crate's dependency set; openssl
-        // s_client is the same route traffic-audit and newsroom
-        // take for outbound HTTPS.
         let mut child = Command::new("openssl")
             .args([
                 "s_client",
@@ -4615,8 +4220,6 @@ fn llm_http_post(url: &str, body: &str, api_key: Option<&str>) -> Result<Vec<u8>
             .map_err(|e| format!("LLM read failed: {e}"))?;
         out
     };
-    // openssl s_client may prefix its own chatter; the HTTP
-    // response starts at the first "HTTP/" marker.
     let start = raw
         .windows(5)
         .position(|w| w == b"HTTP/")
@@ -4643,8 +4246,6 @@ fn llm_http_post(url: &str, body: &str, api_key: Option<&str>) -> Result<Vec<u8>
     }
 }
 
-/// One chat completion against the configured endpoint. Returns
-/// the message content; transport and shape problems are Err.
 pub fn llm_chat_completion(cfg: &LlmConfig, prompt: &str) -> Result<String, String> {
     let url = format!(
         "{}/chat/completions",
@@ -4670,11 +4271,6 @@ pub fn llm_chat_completion(cfg: &LlmConfig, prompt: &str) -> Result<String, Stri
         .ok_or_else(|| "LLM response has no choices[0].message.content".to_string())
 }
 
-/// The prompt for one function. The function's strings and
-/// decompilation are untrusted data (a binary can carry strings
-/// crafted to steer an analysis agent), so they are fenced and
-/// labelled as data; the answer is constrained to the analysis
-/// contract and validated mechanically afterwards.
 pub fn build_analysis_prompt(f: &BundleFunction) -> String {
     let calls: Vec<String> = f
         .calls
@@ -4716,9 +4312,6 @@ pub fn build_analysis_prompt(f: &BundleFunction) -> String {
     )
 }
 
-/// Ask the LLM to read one function and return its raw record.
-/// The record is NOT trusted: it goes through validate_analysis
-/// and the citation check like any canned record.
 pub fn llm_read_function(cfg: &LlmConfig, f: &BundleFunction) -> Result<Value, String> {
     let content = llm_chat_completion(cfg, &build_analysis_prompt(f))?;
     let trimmed = content.trim();
@@ -4732,17 +4325,12 @@ pub fn llm_read_function(cfg: &LlmConfig, f: &BundleFunction) -> Result<Value, S
         .map_err(|e| format!("LLM answer is not a JSON record: {e}"))
 }
 
-// ---------------------------------------------------------------- rev engine
-
 pub fn rev_image_present() -> bool {
     docker(&["image", "inspect", REV_IMAGE], None)
         .map(|p| p.returncode == 0)
         .unwrap_or(false)
 }
 
-/// The docker run argument list for the rev engine (after
-/// "docker"), factored out so tests can pin the isolation flags,
-/// like docker_run_args for the scanner.
 pub fn rev_run_args(target_file: &str, out_dir: &str, name: &str) -> Vec<String> {
     let (uid, gid) = uid_gid();
     vec![
@@ -4777,8 +4365,6 @@ pub fn rev_run_args(target_file: &str, out_dir: &str, name: &str) -> Vec<String>
     ]
 }
 
-/// Run the rev engine; it writes bundle.json into out_dir.
-/// Returns (exit_code, combined_log, timed_out).
 pub fn run_rev_container(
     target_file: &str,
     out_dir: &str,
@@ -4801,12 +4387,8 @@ pub fn run_rev_container(
     }
 }
 
-// ---------------------------------------------------------------- run_bin
-
 pub struct BinOptions {
-    /// Pre-generated analysis bundle; skips the engine entirely.
     pub bundle: Option<std::path::PathBuf>,
-    /// Directory holding analyses.json (canned AI records).
     pub analyses: Option<std::path::PathBuf>,
     pub queue_limit: usize,
     pub timeout: u64,
@@ -4878,9 +4460,6 @@ fn bin_function_json(
     Value::Object(entry)
 }
 
-/// The bin profile run. Writes report.json into out_dir and
-/// returns it with the process exit code. The target is only ever
-/// read — never executed, never modified.
 pub fn run_bin(
     target: &Path,
     out_dir: &Path,
@@ -4894,7 +4473,6 @@ pub fn run_bin(
         String::new()
     };
 
-    // Sections that stay meaningful even when the run fails early.
     let mut engine = Map::new();
     engine.insert("name".into(), Value::String("ghidra".into()));
     engine.insert(
@@ -5061,7 +4639,6 @@ pub fn run_bin(
         }
     }
 
-    // ---- AI source ------------------------------------------------
     enum AiKind {
         None,
         File,
@@ -5069,7 +4646,6 @@ pub fn run_bin(
     }
     let mut ai_kind = AiKind::None;
     let mut ai_detail = String::new();
-    // address -> raw record, or the reason the source failed it
     let mut records: std::collections::HashMap<u64, Result<Value, String>> =
         std::collections::HashMap::new();
     let mut ignored_records = 0u64;
@@ -5105,7 +4681,6 @@ pub fn run_bin(
         }
     }
 
-    // ---- selector + judging --------------------------------------
     let mut function_entries: Vec<Value> = Vec::new();
     let mut counts: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
     let mut queued = 0u64;
@@ -5116,7 +4691,6 @@ pub fn run_bin(
         let queue = select_queue(b, opts.queue_limit);
         queued = queue.len() as u64;
         if matches!(ai_kind, AiKind::File) {
-            // records already loaded above
         } else if let Some(cfg) = llm {
             ai_kind = AiKind::Llm;
             for &qi in &queue {
@@ -5149,7 +4723,6 @@ pub fn run_bin(
     let cited = count("cited");
     let not_covered = total - queued;
 
-    // ---- coverage -------------------------------------------------
     let mut bin_coverage = Map::new();
     if !engine_ok {
         bin_coverage.insert("status".into(), Value::String("not_covered".into()));
@@ -5209,7 +4782,6 @@ pub fn run_bin(
     let mut coverage = Map::new();
     coverage.insert("binary".into(), Value::Object(bin_coverage));
 
-    // ---- binary_analysis section ----------------------------------
     let mut ai_source = Map::new();
     ai_source.insert(
         "kind".into(),
@@ -5269,7 +4841,6 @@ pub fn run_bin(
     );
     binary_analysis.insert("summary".into(), Value::Object(ba_summary));
 
-    // ---- report ----------------------------------------------------
     let overall = if !engine_ok {
         "failed"
     } else if bin_coverage_status(&coverage) == "scanned" {
@@ -5325,18 +4896,6 @@ fn bin_coverage_status(coverage: &Map<String, Value>) -> String {
         .to_string()
 }
 
-// ---------------------------------------------------------------------------
-// Triage mode (design: docs/plan-triage.md).
-//
-// Reachability triage for SCA findings, in the shape of OWASP
-// Xpsd's funnel but with SeCute's split of labor: deterministic
-// stages first (is the vulnerable package used by first-party
-// code at all?), an optional BYO-LLM stage behind them, and
-// verdicts that are priorities, never proofs. The source report
-// is never modified and no finding is ever deleted — triage only
-// orders the work and records why.
-// ---------------------------------------------------------------------------
-
 pub const TRIAGE_REPORT_SCHEMA_VERSION: u64 = 1;
 
 #[derive(Clone, Debug)]
@@ -5346,10 +4905,6 @@ pub struct UsageSite {
     pub text: String,
 }
 
-/// Import/module names a package is actually imported under.
-/// Well-known renames first (PyYAML is `import yaml`, Pillow is
-/// `import PIL`); otherwise the package name itself plus its
-/// normalized form (lowercase, dashes to underscores).
 pub fn import_names_for(ecosystem: &str, package: &str) -> Vec<String> {
     let eco = ecosystem.to_lowercase();
     if eco.contains("pypi") || eco == "python" {
@@ -5423,11 +4978,6 @@ fn collect_source_files(dir: &Path, exts: &[&str], out: &mut Vec<std::path::Path
     }
 }
 
-/// Search first-party source for import evidence of a package.
-/// Returns (evidence sites, files searched). Evidence is capped
-/// at 5 sites; manifests and lockfiles are never evidence (being
-/// listed is not being used), and dependency directories are
-/// skipped entirely.
 pub fn search_package_usage(
     target: &Path,
     ecosystem: &str,
@@ -5529,10 +5079,6 @@ fn js_line_imports(line: &str, names: &[String]) -> bool {
     false
 }
 
-/// Combine the LLM judge's verdict with the adversarial
-/// rebuttal's. Only a not_reachable first verdict is rebutted
-/// (the conservative direction needs no defense), and when the
-/// rebuttal disagrees, the rebuttal wins — the Xpsd rule.
 pub fn triage_llm_verdict(first: &str, rebuttal: Option<&str>) -> &'static str {
     match first {
         "reachable" => "llm_reachable",
@@ -5628,10 +5174,6 @@ fn verdict_rank(verdict: &str) -> u64 {
     }
 }
 
-/// Run triage over a report's SCA findings. Writes
-/// triage-report.json into out_dir; the source report is only
-/// read. Exit codes: 0 done (triage is advisory), 2 the report
-/// could not be read, 1 the workspace could not be prepared.
 pub fn run_triage(
     target: &Path,
     source_report_path: &Path,
@@ -5757,7 +5299,6 @@ pub fn run_triage(
                             evidence.len()
                         )),
                     );
-                    // Optional LLM reachability stage.
                     if let (true, Some(cfg)) = (use_llm, &llm_cfg) {
                         if llm_budget > 0 {
                             llm_budget -= 1;

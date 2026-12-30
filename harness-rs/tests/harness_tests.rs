@@ -1,9 +1,3 @@
-//! Ports of tests/test_harness.py: per-check statuses, report
-//! integrity, provenance. Fabricated tool outputs (exit-code files
-//! and JSON) are fed to normalize instead of running containers;
-//! a failed or incomplete check must never normalize into a clean
-//! result.
-
 use secute_harness as h;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -233,8 +227,6 @@ fn sbom_syft_failure_is_a_knock_on_error_for_grype() {
     assert_eq!(r["status"], "failed");
 }
 
-// --- provenance --------------------------------------------------------
-
 #[test]
 fn scan_script_records_tool_versions() {
     let script = h::build_scan_script("sbom");
@@ -290,7 +282,7 @@ fn raw_output_hashes_match_content() {
         .collect();
     assert_eq!(hashes["osv.json"]["sha256"], expect);
     assert_eq!(hashes["osv.json"]["bytes"], payload.len());
-    assert!(hashes.get("gitleaks.json").is_none()); // missing output is skipped
+    assert!(hashes.get("gitleaks.json").is_none());
 }
 
 fn git(cwd: &Path, args: &[&str]) {
@@ -360,8 +352,6 @@ fn normalize_carries_schema_version_and_provenance() {
     assert!(r2.get("provenance").is_none());
 }
 
-// --- sast --------------------------------------------------------------
-
 fn opengrep_output(results: Value, errors: Value, scanned: Option<Value>) -> String {
     json!({
         "version": "2.1.0",
@@ -419,7 +409,7 @@ fn sast_run_normalizes_opengrep_findings() {
     assert_eq!(sevs, ["high", "medium", "low"]);
     let first = &tool["findings"][0];
     assert_eq!(first["rule"], "python.lang.security.audit.eval-detected");
-    assert_eq!(first["file"], "src/app.py"); // /target/ prefix stripped
+    assert_eq!(first["file"], "src/app.py");
     assert_eq!(first["line"], 3);
     assert_eq!(first["cwe"], "CWE-95");
     assert_eq!(r["summary"]["total_findings"], 3);
@@ -483,13 +473,6 @@ fn sast_scan_script_includes_secute_supplemental_rules() {
 
 #[test]
 fn scan_script_ignores_target_suppression_config() {
-    // The target is untrusted: no scanner may honor suppression
-    // configuration shipped inside it (.gitleaks.toml,
-    // osv-scanner.toml, .syft.yaml, .grype.yaml, trivy.yaml,
-    // .trivyignore, .semgrepignore, .gitignore, zizmor.yml) or
-    // inline suppression comments where a switch exists. Every
-    // scanner is pointed at trusted empty configuration under
-    // /out instead.
     let full = h::build_scan_script("full");
     assert!(full.contains("mkdir -p /out/.trusted-config"));
     assert!(full.contains("--config /out/.trusted-config/gitleaks.toml"));
@@ -532,8 +515,6 @@ fn secute_rules_file_ships_both_rules() {
     assert!(text.contains("php.security.xss.tainted-output"));
     assert!(text.contains("php.security.redirect.tainted-header"));
 }
-
-// --- iac ---------------------------------------------------------------
 
 fn trivy_output(results: Option<Value>) -> String {
     let mut out = json!({"SchemaVersion": 2, "ArtifactType": "filesystem"});
@@ -693,9 +674,6 @@ fn iac_scan_script_uses_baked_checks_offline() {
 
 #[test]
 fn run_container_uses_portable_docker_flags() {
-    // The production docker invocation must not name a seccomp
-    // profile explicitly (CI failure, 2026-12-02); the daemon
-    // default applies when unnamed.
     let args = h::docker_run_args("/tmp/t", "/tmp/o", "repo", "none", "secute-test");
     let joined = args.join(" ");
     assert!(!joined.contains("seccomp"));
@@ -723,11 +701,8 @@ fn osv_scanner_v2_runs_offline_without_transitive_resolution() {
         "osv-scanner scan source --config=/out/.trusted-config/osv-scanner.toml --recursive --no-ignore --no-resolve --offline"
     ));
     assert!(script.contains("--sbom /out/osv-manifest-input.cdx.json"));
-    // The v1 bare invocation must not survive anywhere.
     assert!(!script.contains("osv-scanner --format json"));
 }
-
-// --- ci (zizmor) -----------------------------------------------------------
 
 fn zizmor_finding(rule: &str, severity: &str, row: u64) -> Value {
     json!({
@@ -777,7 +752,7 @@ fn ci_run_normalizes_zizmor_findings() {
     assert_eq!(first["severity"], "high");
     assert_eq!(first["confidence"], "high");
     assert_eq!(first["file"], ".github/workflows/ci.yml");
-    assert_eq!(first["line"], 7); // zizmor rows are 0-based
+    assert_eq!(first["line"], 7);
     assert_eq!(r["summary"]["total_findings"], 2);
 }
 
@@ -811,8 +786,6 @@ fn ci_profile_is_zizmor_only_and_stays_out_of_full() {
     assert!(script.contains("zizmor --version"));
 }
 
-// --- sca-manifest (manifest fallback) -------------------------------------
-
 fn osv_finding_json(name: &str, version: &str, ecosystem: &str, id: &str) -> String {
     json!({"results": [{"source": {"path": "/out/osv-manifest-input.cdx.json",
                                    "type": "sbom"},
@@ -843,7 +816,6 @@ fn manifest_fallback_detects_exact_pin_and_reports_the_rest() {
     assert_eq!(h::exact_pins(&inv).len(), 1);
     let input = std::fs::read_to_string(out.join("osv-manifest-input.cdx.json")).unwrap();
     assert!(input.contains("pkg:cargo/regex@1.5.4"));
-    // Fabricate the scanner's verdict on that input.
     std::fs::write(out.join("osv-manifest.exit"), "1").unwrap();
     std::fs::write(
         out.join("osv-manifest.json"),
@@ -867,8 +839,6 @@ fn manifest_fallback_detects_exact_pin_and_reports_the_rest() {
     assert_eq!(tool["artifacts"], 1);
     assert_eq!(tool["findings"][0]["id"], "RUSTSEC-2022-0013");
     assert_eq!(tool["findings"][0]["package"], "regex");
-    // Coverage tells the other half of the story: serde was seen
-    // but could not be checked.
     let rust = &r["coverage"]["crates.io"];
     assert_eq!(rust["status"], "partial");
     assert_eq!(rust["unresolved"][0]["name"], "serde");
@@ -881,7 +851,6 @@ fn manifest_fallback_without_manifests_is_not_applicable() {
     write_tree(&target, &[("README.md", "hi\n")]);
     let out = temp_dir("mf-out-none");
     h::prepare_manifest_scan(&target, &out);
-    // No exact pins -> no scanner input is staged.
     assert!(!out.join("osv-manifest-input.cdx.json").exists());
     std::fs::write(out.join("osv-manifest.exit"), "0").unwrap();
     std::fs::write(out.join("osv-manifest.json"), json!({"results": []}).to_string())
@@ -934,7 +903,6 @@ fn manifest_fallback_without_exact_pins_is_not_applicable() {
         .as_str()
         .unwrap()
         .contains("no exact-pinned dependencies"));
-    // ...and coverage still records serde as not covered.
     assert_eq!(r["coverage"]["crates.io"]["status"], "not_covered");
     assert_eq!(r["status"], "partial");
 }
@@ -975,8 +943,6 @@ fn manifest_control_fixture_yields_the_planted_pins() {
     assert!(unresolved_names.iter().any(|n| n.contains("dynlib")));
 }
 
-// --- coverage ------------------------------------------------------------
-
 fn write_tree(root: &Path, files: &[(&str, &str)]) {
     for (rel, content) in files {
         let path = root.join(rel);
@@ -990,8 +956,6 @@ fn normalize_on_target(tag: &str, target: &Path, out_files: &[(&str, String)]) -
     for (name, content) in out_files {
         std::fs::write(out.join(name), content).unwrap();
     }
-    // Mirror a real run: the manifest fallback was prepared
-    // (inventory staged) and produced an empty result.
     std::fs::write(out.join("osv-manifest.exit"), "0").unwrap();
     std::fs::write(
         out.join("osv-manifest.json"),
@@ -1037,16 +1001,11 @@ fn coverage_marks_lockfile_ecosystem_scanned() {
     let r = normalize_on_target("cov-lock", &target, &files);
     assert_eq!(r["coverage"]["crates.io"]["status"], "scanned");
     assert_eq!(r["coverage"]["npm"]["status"], "scanned");
-    // A lockfile governs: the run may still call itself complete.
     assert_eq!(r["status"], "complete");
 }
 
 #[test]
 fn coverage_gap_downgrades_complete_to_partial() {
-    // The local-pass shape: an npm lockfile exists, Rust and Gradle
-    // manifests exist, but neither has a lockfile. Before coverage
-    // existed this run reported complete; the Rust/Gradle silence
-    // must now surface.
     let target = temp_dir("cov-target-gap");
     write_tree(
         &target,
@@ -1078,7 +1037,6 @@ fn coverage_gap_downgrades_complete_to_partial() {
         .as_str()
         .unwrap()
         .contains("dynamic"));
-    // Every check passed, yet the run is only partial.
     assert_eq!(status(&r, "osv-scanner"), "passed");
     assert_eq!(r["status"], "partial");
 }
@@ -1152,9 +1110,6 @@ fn inventory_parses_cargo_and_gradle_manifests() {
         .filter(|d| d["exact"].is_null())
         .map(|d| (d["name"].as_str().unwrap(), d["reason"].as_str().unwrap()))
         .collect();
-    // anyhow inherits the workspace's caret range; helper is a path
-    // dep; serde's "1" is a range; the BOM and the versionless
-    // starter are unresolvable from the build file alone.
     assert!(unresolved.iter().any(|(n, r)| *n == "anyhow" && r.contains("caret")));
     assert!(unresolved.iter().any(|(n, r)| *n == "helper" && r.contains("path")));
     assert!(unresolved.iter().any(|(n, r)| *n == "serde" && r.contains("caret")));
@@ -1164,7 +1119,6 @@ fn inventory_parses_cargo_and_gradle_manifests() {
     assert!(unresolved
         .iter()
         .any(|(n, r)| n.contains("spring-boot-starter-web") && r.contains("no version")));
-    // The generated SBOM carries exactly the exact pins, as purls.
     let sbom = h::manifest_sbom(&inv);
     let purls: Vec<&str> = sbom["components"]
         .as_array()
@@ -1177,13 +1131,6 @@ fn inventory_parses_cargo_and_gradle_manifests() {
     assert!(purls.contains(&"pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"));
     assert!(purls.contains(&"pkg:maven/com.google.guava/guava@31.1-jre"));
 }
-
-// ---------------------------------------------------------------------------
-// Fix mode (Phase 1): planning, the requirements.txt editor, and
-// the end-to-end flow. The re-scan cannot run here (no scanner
-// image in the test environment), so the honest end state is
-// applied_unverified — never "fixed".
-// ---------------------------------------------------------------------------
 
 #[test]
 fn fix_version_compare_orders_dotted_versions() {
@@ -1279,33 +1226,22 @@ fn fix_run_end_to_end_marks_unverified_without_scanner() {
     assert!(out.join("fix-report.json").exists());
 }
 
-// ---------------------------------------------------------------------------
-// Code fix mode: proposal guards, verdicts, and the end-to-end
-// flow (docs/plan-code-fix.md). Without the scanner image the
-// honest end state is applied_unverified, never pattern_resolved.
-// ---------------------------------------------------------------------------
-
 const GOOD_DIFF: &str = "--- a/vuln.php\n+++ b/vuln.php\n@@ -1,3 +1,3 @@\n <?php\n-$html = '<pre>Hello ' . $_GET['name'] . '</pre>';\n+$html = '<pre>Hello ' . htmlspecialchars($_GET['name'], ENT_QUOTES, 'UTF-8') . '</pre>';\n echo $html;\n";
 
 #[test]
 fn code_fix_guards_reject_cheats_and_accept_honest_diff() {
     assert!(h::check_proposal_guards(GOOD_DIFF, "vuln.php", 2).is_ok());
-    // suppression comment
     let cheat = GOOD_DIFF.replace(
         "htmlspecialchars($_GET['name'], ENT_QUOTES, 'UTF-8')",
         "$_GET['name'] // nosemgrep",
     );
     assert!(h::check_proposal_guards(&cheat, "vuln.php", 2).is_err());
-    // another file
     let other = GOOD_DIFF.replace("vuln.php", "other.php");
     assert!(h::check_proposal_guards(&other, "vuln.php", 2).is_err());
-    // deletion only
     let del = "--- a/vuln.php\n+++ b/vuln.php\n@@ -1,3 +1,2 @@\n <?php\n-$html = '<pre>Hello ' . $_GET['name'] . '</pre>';\n echo $html;\n";
     assert!(h::check_proposal_guards(del, "vuln.php", 2).is_err());
-    // hunk far from the finding
     let far = "--- a/vuln.php\n+++ b/vuln.php\n@@ -90,3 +90,3 @@\n <?php\n-$x = $_GET['a'];\n+$x = htmlspecialchars($_GET['a']);\n echo $x;\n";
     assert!(h::check_proposal_guards(far, "vuln.php", 2).is_err());
-    // not a diff at all
     assert!(h::check_proposal_guards("just prose", "vuln.php", 2).is_err());
 }
 
@@ -1330,15 +1266,12 @@ fn code_fix_verdicts_from_counts() {
         status: status.into(),
         detail: String::new(),
     };
-    // gone -> pattern_resolved
     let mut a = vec![mk("applied")];
     h::apply_code_verdicts(&mut a, &report_with(1), &report_with(0));
     assert_eq!(a[0].status, "pattern_resolved");
-    // still there -> still_present
     let mut a = vec![mk("applied")];
     h::apply_code_verdicts(&mut a, &report_with(1), &report_with(1));
     assert_eq!(a[0].status, "still_present");
-    // growth anywhere -> regressed
     let mut a = vec![mk("applied")];
     h::apply_code_verdicts(&mut a, &report_with(1), &report_with(2));
     assert_eq!(a[0].status, "regressed");
@@ -1389,11 +1322,6 @@ fn code_fix_run_end_to_end_marks_unverified_without_scanner() {
     let patch = std::fs::read_to_string(out.join("patch.diff")).unwrap();
     assert!(patch.contains("htmlspecialchars"), "{patch}");
 }
-
-// ---------------------------------------------------------------------------
-// Triage mode: deterministic usage search, verdict combination,
-// and the end-to-end flow (docs/plan-triage.md).
-// ---------------------------------------------------------------------------
 
 #[test]
 fn triage_import_names_cover_renames_and_plain_packages() {

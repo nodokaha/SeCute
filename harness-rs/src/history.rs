@@ -1,27 +1,3 @@
-//! Project-local execution history (Phase 1 of
-//! docs/plan-agent-telemetry.md).
-//!
-//! Every seccheck execution (run / fix / triage) is recorded as a
-//! session in `.secute/events.sqlite` under the operator's project
-//! directory, with one action event per tool and one coverage
-//! event per ecosystem. The store answers cross-run questions a
-//! single report.json cannot: which tool keeps failing the same
-//! way, which coverage gaps recur, what happened in a past run.
-//!
-//! Boundaries, deliberately stricter than a general agent
-//! telemetry log:
-//! - Finding bodies are never stored. Only counts, statuses and
-//!   short detail strings, so secrets a scanner found do not get
-//!   a second home here.
-//! - The target is identified by a hash of its path, not the
-//!   path itself.
-//! - `.secute/` is added to .gitignore; the database file is
-//!   mode 600; a symlinked store directory or database is
-//!   refused rather than followed.
-//! - Records are the operator's: `purge` deletes by session or
-//!   by date. Absence of a record is not proof nothing happened;
-//!   doctor and summary output say so.
-
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -50,9 +26,6 @@ pub fn db_path(project: &Path) -> PathBuf {
     store_dir(project).join(DB_FILE)
 }
 
-/// Create the store directory and database if needed, add
-/// `.secute/` to .gitignore when the project is a git work tree,
-/// and return the database path. Refuses symlinked paths.
 pub fn init(project: &Path) -> Result<PathBuf, String> {
     let dir = store_dir(project);
     if is_symlink(&dir) {
@@ -157,9 +130,6 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// Record one finished seccheck execution. `report` is the same
-/// value written to report.json / fix-report.json /
-/// triage-report.json; only counts and statuses are extracted.
 pub fn record_report(
     project: &Path,
     command: &str,
@@ -243,7 +213,6 @@ pub fn record_report(
         &format!("command={command} profile={}", profile.unwrap_or("-")),
     )?;
 
-    // Scanner tools (run / bin reports).
     if let Some(tools) = report["tools"].as_object() {
         for (tool, data) in tools {
             let status = data["status"].as_str().unwrap_or("unknown");
@@ -257,7 +226,6 @@ pub fn record_report(
             )?;
         }
     }
-    // Fix actions (fix-report.json).
     if let Some(actions) = report["actions"].as_array() {
         for a in actions {
             let tool = a["kind"].as_str().unwrap_or("fix");
@@ -272,8 +240,6 @@ pub fn record_report(
             )?;
         }
     }
-    // Triage entries (triage-report.json): verdicts are the
-    // action results; evidence text is not stored.
     if let Some(entries) = report["entries"].as_array() {
         for e in entries {
             let tool = e["tool"].as_str().unwrap_or("triage");
@@ -288,8 +254,6 @@ pub fn record_report(
             )?;
         }
     }
-    // Coverage per ecosystem, with the reason kept attached so a
-    // recurring gap can be searched by its reason.
     if let Some(coverage) = report["coverage"].as_object() {
         for (eco, data) in coverage {
             if let Some(status) = data["status"].as_str() {
@@ -394,8 +358,6 @@ pub fn timeline(project: &Path, session_id: &str) -> Result<Vec<EventRow>, Strin
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-/// Tool actions across sessions, newest first. `search` matches
-/// tool, status and detail text; `status` filters exactly.
 pub fn actions(
     project: &Path,
     search: Option<&str>,
@@ -478,9 +440,6 @@ pub fn doctor(project: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// Delete sessions (and their events) by id prefix or by start
-/// date (`before`, ISO date/datetime string comparison).
-/// Returns the number of sessions removed.
 pub fn purge(
     project: &Path,
     before: Option<&str>,
@@ -513,41 +472,17 @@ pub fn purge(
     Ok(ids.len())
 }
 
-/// Recording is on unless SECUTE_HISTORY=off or the caller
-/// passes --no-history.
 pub fn enabled_by_env() -> bool {
     std::env::var("SECUTE_HISTORY")
         .map(|v| v != "off" && v != "0")
         .unwrap_or(true)
 }
 
-// ----------------------------------------------------------------
-// Phase 2: agent session ingest (docs/plan-agent-telemetry.md).
-//
-// A BYO AI agent's session is recorded into the same store as
-// seccheck's own executions, via `seccheck history ingest`
-// (generic JSON) or generated Codex hooks. The boundaries are
-// stricter than a general telemetry log:
-// - Prompt bodies are not stored by default: length and hash
-//   only. `--record-raw` is the explicit opt-in.
-// - Tool arguments and results pass through `redact`, which
-//   replaces secret-looking values with a hash and length.
-// - Coverage is what the agent reported through its hooks.
-//   Subprocess file/network activity is not visible, and doctor
-//   says so; a missing record proves nothing.
-
-/// Replace secret-looking values with `[redacted sha256:… len=N]`.
-/// Hand-rolled on purpose: the crate stays free of a regex
-/// dependency, and the patterns are the ones that actually show
-/// up in tool arguments (key=value, Bearer, known token
-/// prefixes, private-key blocks, long opaque tokens).
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // URL userinfo: scheme://user:password@host. The password
-        // sits between the first ':' after "://" and the '@'.
         if text[i..].starts_with("://") {
             let rest = &text[i + 3..];
             let authority_end = rest
@@ -567,7 +502,6 @@ pub fn redact(text: &str) -> String {
                 }
             }
         }
-        // Private-key block: swallow through the END marker.
         if text[i..].starts_with("-----BEGIN") && text[i..].contains("PRIVATE KEY-----") {
             let end = text[i..]
                 .find("-----END")
@@ -577,7 +511,6 @@ pub fn redact(text: &str) -> String {
             i = end;
             continue;
         }
-        // Bearer / Basic credentials.
         if (text[i..].starts_with("Bearer ")
             || text[i..].starts_with("bearer ")
             || text[i..].starts_with("Basic ")
@@ -596,7 +529,6 @@ pub fn redact(text: &str) -> String {
             i = end;
             continue;
         }
-        // key=value / key: value with a secret-looking key.
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let mut kend = i;
             while kend < bytes.len()
@@ -609,8 +541,6 @@ pub fn redact(text: &str) -> String {
             while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                 j += 1;
             }
-            // key=value / key: value, plus the CLI flag form
-            // --password value (space-separated, no '=').
             let flag_form = i >= 2 && &text[i - 2..i] == "--" && j > kend;
             if j < bytes.len()
                 && ((bytes[j] == b'=' || bytes[j] == b':') || flag_form)
@@ -674,8 +604,6 @@ pub fn redact(text: &str) -> String {
                     continue;
                 }
             }
-            // Known token prefixes and long opaque tokens, checked
-            // at token boundaries.
             let mut tend = i;
             while tend < bytes.len() && is_token_byte(bytes[tend]) {
                 tend += 1;
@@ -689,7 +617,6 @@ pub fn redact(text: &str) -> String {
             i = tend;
             continue;
         }
-        // Copy one UTF-8 char.
         let ch_len = utf8_len(bytes[i]);
         out.push_str(&text[i..(i + ch_len).min(text.len())]);
         i += ch_len;
@@ -741,16 +668,12 @@ fn is_secret_token(token: &str) -> bool {
     if PREFIXES.iter().any(|p| token.starts_with(p)) && token.len() >= 12 {
         return true;
     }
-    // Long opaque token: 40+ chars, mixed letters and digits, no
-    // path or sentence punctuation. Hashes of 32 hex chars (our
-    // own session ids) stay readable.
     token.len() >= 40
         && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         && token.bytes().any(|b| b.is_ascii_digit())
         && token.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-/// One normalized agent event, ready to store.
 pub struct AgentEvent {
     pub session_id: String,
     pub agent: String,
@@ -770,8 +693,6 @@ fn summarize(value: &Value) -> String {
     }
 }
 
-/// Normalize a generic ingest payload:
-/// `{session_id, agent?, kind, tool?, status?, detail?, prompt?, cwd?}`.
 pub fn normalize_generic(payload: &Value, record_raw: bool) -> Result<AgentEvent, String> {
     let kind = payload["kind"]
         .as_str()
@@ -811,8 +732,6 @@ pub fn normalize_generic(payload: &Value, record_raw: bool) -> Result<AgentEvent
     })
 }
 
-/// Normalize a Codex hook payload (`hook_event_name`, `session_id`,
-/// `tool_name`, `tool_input`, `tool_response`, `prompt`, `cwd`).
 pub fn normalize_codex(payload: &Value, record_raw: bool) -> Result<AgentEvent, String> {
     let event = payload["hook_event_name"]
         .as_str()
@@ -884,8 +803,6 @@ pub fn normalize_codex(payload: &Value, record_raw: bool) -> Result<AgentEvent, 
     })
 }
 
-/// Store one normalized agent event, creating the session row on
-/// first sight. Returns the session id.
 pub fn ingest(project: &Path, event: &AgentEvent) -> Result<String, String> {
     let db = init(project)?;
     let mut conn = open_conn(&db)?;
@@ -941,9 +858,6 @@ pub fn ingest(project: &Path, event: &AgentEvent) -> Result<String, String> {
     Ok(event.session_id.clone())
 }
 
-/// Codex hook events worth recording. Trust is the operator's
-/// decision in Codex's /hooks UI; generating the file records
-/// nothing by itself, and doctor says so.
 pub const CODEX_HOOK_EVENTS: &[&str] = &[
     "SessionStart",
     "SessionEnd",
@@ -954,11 +868,6 @@ pub const CODEX_HOOK_EVENTS: &[&str] = &[
     "Stop",
 ];
 
-/// Write or merge `.codex/hooks.json` so Codex hooks feed
-/// `seccheck history ingest --format codex`. Existing entries are
-/// preserved; our entry is added once per event. The command
-/// embeds this machine's absolute binary and project paths, so
-/// the file is not portable — the caller warns about that.
 pub fn hooks_codex(project: &Path, binary: &Path) -> Result<PathBuf, String> {
     let dir = project.join(".codex");
     if is_symlink(&dir) {
@@ -1016,19 +925,6 @@ pub fn hooks_codex(project: &Path, binary: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-// ----------------------------------------------------------------
-// Phase 3: scope freeze and repeated-failure aggregation
-// (docs/plan-agent-telemetry.md).
-//
-// A scope freezes the set of sessions a review is based on,
-// with a manifest hash over the session ids and the event
-// watermark, so the reviewer's own later sessions do not mix
-// into the evidence. The report aggregates what single reports
-// cannot show: per-tool error rates, recurring coverage gaps
-// with their reasons, and repeated identical failures — the
-// raw material for promoting a repeated manual step into a
-// deterministic tool.
-
 fn ensure_scopes_table(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS scopes (
@@ -1051,11 +947,6 @@ pub struct ScopeRow {
     pub max_event_id: i64,
 }
 
-/// Freeze the named sessions (or all recorded sessions when
-/// `session_prefixes` is empty) as a review scope. The manifest
-/// hash covers the sorted session ids and the event watermark;
-/// sessions recorded afterwards are outside the scope even
-/// though they share the store.
 pub fn scope_create(
     project: &Path,
     name: &str,
@@ -1116,9 +1007,6 @@ pub fn scope_create(
         )
         .map_err(|e| e.to_string())?;
     let manifest = sha256_hex(format!("{}\n{}", ids.join("\n"), max_event_id).as_bytes());
-    // A frozen scope is never redefined under the same name:
-    // a citation of name + manifest hash must keep pointing at
-    // the same evidence.
     tx.execute(
         "INSERT INTO scopes (name, created_at, manifest_sha256, session_ids, max_event_id)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1192,16 +1080,8 @@ fn scope_session_ids(
     ))
 }
 
-/// Aggregate report over all sessions, or one frozen scope.
-/// Returns human-readable lines; counts are exact, and an empty
-/// section says so instead of implying health.
 pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String> {
     let conn = open_existing(project)?;
-    // The watermark matters as much as the session set: a
-    // session that is still running when the scope is frozen
-    // (the reviewer's own agent session, typically) keeps
-    // recording under the same id, and those later events are
-    // outside the frozen evidence.
     let (ids, max_event_id): (Vec<String>, i64) = match scope {
         Some(name) => scope_session_ids(&conn, name)?,
         None => (Vec::new(), 0),
@@ -1224,7 +1104,6 @@ pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String
 
     let mut lines = vec![format!("history report: {scope_note}")];
 
-    // Per-tool outcomes.
     lines.push("tool outcomes (action.result):".into());
     {
         let sql = format!(
@@ -1278,7 +1157,6 @@ pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String
         }
     }
 
-    // Recurring coverage gaps, reason attached.
     lines.push("recurring coverage gaps:".into());
     {
         let sql = format!(
@@ -1314,7 +1192,6 @@ pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String
         }
     }
 
-    // Repeated identical failures: same tool, same detail.
     lines.push("repeated failures (same tool and detail, 2+ times):".into());
     {
         let sql = format!(
@@ -1352,8 +1229,6 @@ pub fn report(project: &Path, scope: Option<&str>) -> Result<Vec<String>, String
         }
     }
 
-    // Deterministic-tool candidates: agent tool calls repeated
-    // verbatim across sessions.
     lines.push("repeated agent tool calls (deterministic-tool candidates):".into());
     {
         let sql = format!(
